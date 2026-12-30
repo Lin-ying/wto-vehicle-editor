@@ -17,10 +17,11 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, relative } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { flattenBlkBlock, VehicleBlkInspector, type InspectedBlkParam } from './blk-inspector.ts';
-import { encodeBlk, parseBlkText, setParam, type BlkBlock, type BlkValue } from './lib/blk/index.ts';
+import { ModSourceReader } from './mod-source.ts';
+import { cloneBlock, encodeBlk, formatBlkText, parseBlkText, setParam, type BlkBlock, type BlkParam, type BlkValue } from './lib/blk/index.ts';
 import { getFile, readArchive } from './lib/vromfs/index.ts';
 import {
   panelAssetVersions,
@@ -90,6 +91,8 @@ interface CatalogueVehicleView {
   gift: boolean;
   event: boolean;
   researchType?: string;
+  onlyShownWhenOwned?: boolean;
+  parts?: readonly unknown[];
   inTechTree: boolean;
   treeOrder: number;
   openCostGold: number;
@@ -100,6 +103,367 @@ interface CatalogueVehicleView {
   economicRankSimulation: number;
   economicRankTankHistorical?: number;
   economicRankTankSimulation?: number;
+}
+
+export type AiPoolCategory = 'research' | 'premium' | 'squadron' | 'pack' | 'gift' | 'event' | 'special';
+export const AI_POOL_CATEGORIES: readonly AiPoolCategory[] = [
+  'research', 'premium', 'squadron', 'pack', 'gift', 'event', 'special',
+];
+
+export interface AiPoolCategorySetting {
+  enabled: boolean;
+  weight: number;
+}
+
+export interface AiPoolVehicleRule {
+  enabled?: boolean;
+  weight?: number;
+}
+
+export interface AiPoolSettings {
+  categories: Record<AiPoolCategory, AiPoolCategorySetting>;
+  /** Base weight for a vehicle that is added to the pool because its category was enabled. */
+  newVehicleWeight: number;
+  /** Per-base-vehicle overrides; an explicit enabled flag wins over the category switches. */
+  rules: Record<string, AiPoolVehicleRule>;
+}
+
+export interface AiVehicleMeta {
+  readonly name: string;
+  readonly country: string;
+  readonly unitClass: string;
+  readonly categories: readonly AiPoolCategory[];
+  readonly category: AiPoolCategory;
+  readonly botClass: 'tanks' | 'aircrafts' | 'ships' | null;
+  readonly inTechTree: boolean;
+  readonly premiumPack: boolean;
+  readonly gift: boolean;
+  readonly event: boolean;
+  readonly researchType?: string;
+  readonly onlyShownWhenOwned: boolean;
+  readonly partsCount: number;
+  readonly goldenEagles: number;
+  readonly economicRank: number;
+  readonly economicRankArcade: number;
+  readonly economicRankHistorical: number;
+  readonly economicRankSimulation: number;
+  readonly economicRankTankHistorical?: number;
+  readonly economicRankTankSimulation?: number;
+}
+
+export interface AiPoolLaunchView {
+  readonly difficulty?: string;
+  readonly useTankBots?: boolean;
+  readonly useShipBots?: boolean;
+  readonly isPve?: boolean;
+  readonly countriesAllies?: readonly string[];
+  readonly countriesAxis?: readonly string[];
+  readonly minMrank?: number;
+  readonly maxMrank?: number;
+}
+
+export function createDefaultAiPoolSettings(): AiPoolSettings {
+  const categories = {} as Record<AiPoolCategory, AiPoolCategorySetting>;
+  for (const category of AI_POOL_CATEGORIES) {
+    categories[category] = {
+      // The stock game already includes normal research-tree and golden vehicles in bot pools.
+      enabled: category === 'research' || category === 'premium',
+      weight: 1,
+    };
+  }
+  return { categories, newVehicleWeight: 1, rules: {} };
+}
+
+function clampAiPoolWeight(value: unknown, fallback: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(100, Math.max(0.01, Math.round(n * 1000) / 1000));
+}
+
+function isUnsafeRuleKey(key: string): boolean {
+  return !key || key.length > 160 || key === '__proto__' || key === 'constructor'
+    || key === 'prototype' || key in Object.prototype;
+}
+
+export function sanitizeAiPoolSettings(raw: unknown): AiPoolSettings {
+  const out = createDefaultAiPoolSettings();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  const rec = raw as Record<string, unknown>;
+  const categories = rec.categories;
+  if (categories && typeof categories === 'object' && !Array.isArray(categories)) {
+    for (const category of AI_POOL_CATEGORIES) {
+      const value = (categories as Record<string, unknown>)[category];
+      if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+      const entry = value as Record<string, unknown>;
+      if (typeof entry.enabled === 'boolean') out.categories[category].enabled = entry.enabled;
+      out.categories[category].weight = clampAiPoolWeight(entry.weight, out.categories[category].weight);
+    }
+  }
+  out.newVehicleWeight = clampAiPoolWeight(rec.newVehicleWeight, out.newVehicleWeight);
+  const rules = rec.rules;
+  if (rules && typeof rules === 'object' && !Array.isArray(rules)) {
+    for (const [vehicleId, rawRule] of Object.entries(rules as Record<string, unknown>)) {
+      if (isUnsafeRuleKey(vehicleId) || !rawRule || typeof rawRule !== 'object' || Array.isArray(rawRule)) continue;
+      const rule = rawRule as Record<string, unknown>;
+      const cleaned: AiPoolVehicleRule = {};
+      if (typeof rule.enabled === 'boolean') cleaned.enabled = rule.enabled;
+      if (rule.weight !== undefined) cleaned.weight = clampAiPoolWeight(rule.weight, 1);
+      if (cleaned.enabled !== undefined || cleaned.weight !== undefined) out.rules[vehicleId] = cleaned;
+    }
+  }
+  return out;
+}
+
+/** The pool category a bot list uses for a vehicle, mirroring the launcher's vehicle-type map. */
+export function aiBotPoolClass(unitClass: string): 'tanks' | 'aircrafts' | 'ships' | null {
+  switch (unitClass) {
+    case 'exp_tank':
+    case 'exp_heavy_tank':
+    case 'exp_tank_destroyer':
+    case 'exp_SPAA':
+      return 'tanks';
+    case 'exp_fighter':
+    case 'exp_bomber':
+    case 'exp_assault':
+      return 'aircrafts';
+    case 'exp_ship':
+    case 'exp_destroyer':
+    case 'exp_cruiser':
+    case 'exp_torpedo_boat':
+    case 'exp_gun_boat':
+    case 'exp_torpedo_gun_boat':
+    case 'exp_submarine_chaser':
+    case 'exp_naval_ferry_barge':
+      return 'ships';
+    default:
+      return null;
+  }
+}
+
+/**
+ * Which switches can make this vehicle selectable. Categories overlap on purpose: an event gift
+ * vehicle matches both `gift` and `event`, so enabling either switch is enough.
+ */
+export function aiPoolCategoriesOf(veh: CatalogueVehicleView): AiPoolCategory[] {
+  const partsCount = Array.isArray(veh.parts) ? veh.parts.length : 0;
+  const tankWithParts = aiBotPoolClass(veh.unitClass) === 'tanks' && partsCount > 0;
+  const special = !veh.inTechTree
+    || veh.onlyShownWhenOwned === true
+    || tankWithParts
+    || (veh.researchType !== undefined && veh.researchType !== 'clanVehicle');
+  const standard = veh.inTechTree
+    && !veh.premiumPack
+    && !veh.gift
+    && !veh.event
+    && veh.researchType === undefined
+    && veh.onlyShownWhenOwned !== true
+    && !tankWithParts;
+  const out: AiPoolCategory[] = [];
+  if (standard) out.push((veh.goldenEagles > 0 || veh.openCostGold > 0) ? 'premium' : 'research');
+  if (veh.researchType === 'clanVehicle') out.push('squadron');
+  if (veh.premiumPack) out.push('pack');
+  if (veh.gift) out.push('gift');
+  if (veh.event) out.push('event');
+  if (special) out.push('special');
+  if (out.length === 0) out.push('special');
+  return out;
+}
+
+export function buildAiVehicleMeta(veh: CatalogueVehicleView): AiVehicleMeta {
+  const categories = aiPoolCategoriesOf(veh);
+  const partsCount = Array.isArray(veh.parts) ? veh.parts.length : 0;
+  return {
+    name: veh.name,
+    country: veh.country,
+    unitClass: veh.unitClass,
+    categories,
+    category: categories[0]!,
+    botClass: aiBotPoolClass(veh.unitClass),
+    inTechTree: veh.inTechTree,
+    premiumPack: veh.premiumPack,
+    gift: veh.gift,
+    event: veh.event,
+    ...(veh.researchType !== undefined ? { researchType: veh.researchType } : {}),
+    onlyShownWhenOwned: veh.onlyShownWhenOwned === true,
+    partsCount,
+    goldenEagles: veh.goldenEagles,
+    economicRank: veh.economicRank,
+    economicRankArcade: veh.economicRankArcade,
+    economicRankHistorical: veh.economicRankHistorical,
+    economicRankSimulation: veh.economicRankSimulation,
+    ...(veh.economicRankTankHistorical !== undefined ? { economicRankTankHistorical: veh.economicRankTankHistorical } : {}),
+    ...(veh.economicRankTankSimulation !== undefined ? { economicRankTankSimulation: veh.economicRankTankSimulation } : {}),
+  };
+}
+
+function aiPoolMrank(meta: AiVehicleMeta, difficulty: string, isTankMode: boolean): number {
+  if (difficulty === 'arcade') return meta.economicRankArcade;
+  if (difficulty === 'simulator' || difficulty === 'hardcore') {
+    return isTankMode && meta.economicRankTankSimulation !== undefined
+      ? meta.economicRankTankSimulation
+      : meta.economicRankSimulation;
+  }
+  return isTankMode && meta.economicRankTankHistorical !== undefined
+    ? meta.economicRankTankHistorical
+    : meta.economicRankHistorical;
+}
+
+function aiAddedBaseWeight(meta: AiVehicleMeta): number {
+  if (meta.botClass !== 'tanks') return 1;
+  switch (meta.unitClass) {
+    case 'exp_SPAA': return 0.65;
+    case 'exp_heavy_tank': return 0.85;
+    case 'exp_tank_destroyer': return 0.55;
+    case 'exp_tank': return 1;
+    default: return 0.85;
+  }
+}
+
+/**
+ * Rewrite the server's bot pool with the player's AI-vehicle switches and relative weights.
+ *
+ * Existing entries keep the server's category/country weight and are multiplied by the matched
+ * category weight and per-vehicle weight. Missing vehicles are added (within the launch's BR window
+ * and country set) when their category or per-vehicle switch allows them. The function only edits
+ * `customBots`; it never changes the player's own lineup or server economy.
+ */
+export function customizeAiBotPool(
+  pool: CustomBotsPoolView,
+  launch: AiPoolLaunchView,
+  metaById: ReadonlyMap<string, AiVehicleMeta>,
+  settings: AiPoolSettings,
+): { readonly pool: CustomBotsPoolView; readonly added: number; readonly removed: number; readonly reweighted: number } {
+  let added = 0;
+  let removed = 0;
+  let reweighted = 0;
+  const difficulty = String(launch.difficulty ?? 'realistic').toLowerCase();
+  const isTankMode = launch.useTankBots === true;
+  const minMrank = typeof launch.minMrank === 'number' ? launch.minMrank : 0;
+  const maxMrank = typeof launch.maxMrank === 'number' ? launch.maxMrank : Infinity;
+  const countries = new Set<string>();
+  const addCountries = (list: readonly string[] | undefined): void => {
+    for (const country of list ?? []) {
+      if (typeof country !== 'string' || !country) continue;
+      countries.add(country.startsWith('country_') ? country : `country_${country}`);
+    }
+  };
+  addCountries(launch.countriesAllies);
+  if (!launch.isPve) addCountries(launch.countriesAxis);
+  if (countries.size === 0) {
+    for (const list of [pool.tanks, pool.aircrafts, pool.ships]) {
+      for (const entry of list) countries.add(entry.country.startsWith('country_') ? entry.country : `country_${entry.country}`);
+    }
+  }
+
+  // Estimate the launcher's per-country multiplier from entries it already weighted. Newly added
+  // vehicles should follow the same country weighting instead of silently getting a 1x factor.
+  const countryRatios = new Map<string, number[]>();
+  for (const list of [pool.tanks, pool.aircrafts, pool.ships]) {
+    for (const entry of list) {
+      const meta = metaById.get(aiBaseId(entry.name));
+      const base = meta ? aiAddedBaseWeight(meta) : 0;
+      const weight = typeof entry.weight === 'number' ? entry.weight : 0;
+      if (!meta || base <= 0 || weight <= 0) continue;
+      const country = meta.country.startsWith('country_') ? meta.country.slice('country_'.length) : meta.country;
+      const listForCountry = countryRatios.get(country) ?? [];
+      listForCountry.push(weight / base);
+      countryRatios.set(country, listForCountry);
+    }
+  }
+  const countryFactor = new Map<string, number>();
+  for (const [country, ratios] of countryRatios) {
+    const sorted = [...ratios].sort((a, b) => a - b);
+    const median = sorted[Math.floor(sorted.length / 2)] ?? 1;
+    countryFactor.set(country, Math.min(100, Math.max(0.01, median)));
+  }
+
+  const allowedFor = (meta: AiVehicleMeta): boolean => {
+    const rule = settings.rules[meta.name];
+    if (rule?.enabled === false) return false;
+    if (rule?.enabled === true) return true;
+    return meta.categories.some((category) => settings.categories[category]?.enabled === true);
+  };
+  const multiplierFor = (meta: AiVehicleMeta): number => {
+    const rule = settings.rules[meta.name];
+    const enabledCategories = meta.categories.filter((entry) => settings.categories[entry]?.enabled === true);
+    const category = enabledCategories.length > 0
+      ? enabledCategories.reduce((best, entry) => (
+        (settings.categories[entry]?.weight ?? 1) > (settings.categories[best]?.weight ?? 1) ? entry : best
+      ))
+      : meta.categories[0];
+    const categoryWeight = category ? (settings.categories[category]?.weight ?? 1) : 1;
+    const ruleWeight = rule?.weight ?? 1;
+    return Math.min(1_000_000, Math.max(0.0001, categoryWeight * ruleWeight));
+  };
+
+  const process = (entries: readonly BotPoolEntryView[], poolName: 'tanks' | 'aircrafts' | 'ships'): BotPoolEntryView[] => {
+    const out: BotPoolEntryView[] = [];
+    const present = new Set<string>();
+    for (const entry of entries) {
+      const baseId = aiBaseId(entry.name);
+      const meta = metaById.get(baseId);
+      if (!meta) {
+        out.push(entry);
+        continue;
+      }
+      present.add(baseId);
+      if (!allowedFor(meta)) {
+        removed++;
+        continue;
+      }
+      const factor = multiplierFor(meta);
+      if (factor === 1) {
+        out.push(entry);
+        continue;
+      }
+      const original = typeof entry.weight === 'number' && Number.isFinite(entry.weight) ? entry.weight : 1;
+      out.push({ ...entry, weight: Math.max(0.01, Math.round(original * factor * 1000) / 1000) });
+      reweighted++;
+    }
+    const poolUsed = poolName === 'tanks'
+      ? (launch.useTankBots === true || entries.length > 0)
+      : poolName === 'ships'
+        ? (launch.useShipBots === true || entries.length > 0)
+        : (entries.length > 0 || (launch.useTankBots !== true && launch.useShipBots !== true));
+    if (!poolUsed) return out;
+    for (const meta of metaById.values()) {
+      if (meta.botClass !== poolName || present.has(meta.name)) continue;
+      if (!countries.has(meta.country)) continue;
+      const mrank = aiPoolMrank(meta, difficulty, isTankMode);
+      if (!Number.isFinite(mrank) || mrank < minMrank || mrank > maxMrank) continue;
+      if (!allowedFor(meta)) continue;
+      const rule = settings.rules[meta.name];
+      const forced = rule?.enabled === true;
+      // Research/premium vehicles are already considered by the stock selector. Do not duplicate
+      // its BR-window, support-vehicle and pool-limit logic by silently adding the ones it left out;
+      // only an explicit per-vehicle "force use" adds a missing one.
+      if (!forced && meta.categories.some((category) => category === 'research' || category === 'premium')) continue;
+      const factor = multiplierFor(meta);
+      const bareCountry = meta.country.startsWith('country_') ? meta.country.slice('country_'.length) : meta.country;
+      const weight = Math.max(0.01, Math.round(aiAddedBaseWeight(meta) * (countryFactor.get(bareCountry) ?? 1) * settings.newVehicleWeight * factor * 1000) / 1000);
+      if (!Number.isFinite(weight)) continue;
+      out.push({
+        name: meta.name,
+        country: meta.country.startsWith('country_') ? meta.country.slice('country_'.length) : meta.country,
+        weight,
+      });
+      present.add(meta.name);
+      added++;
+    }
+    return out;
+  };
+
+  return {
+    pool: {
+      ...pool,
+      tanks: process(pool.tanks, 'tanks'),
+      aircrafts: process(pool.aircrafts, 'aircrafts'),
+      ships: process(pool.ships, 'ships'),
+    },
+    added,
+    removed,
+    reweighted,
+  };
 }
 
 interface VehicleEconomyView {
@@ -287,6 +651,7 @@ interface StoredVehicleOverrides {
 interface VehicleEditorSettings {
   privateWeapons: boolean;
   excludeModifiedFromAi: boolean;
+  aiPool?: AiPoolSettings;
 }
 
 type GlobalPackName = 'aces.vromfs.bin' | 'char.vromfs.bin';
@@ -411,6 +776,20 @@ interface IndexedVehicle {
   readonly premiumPack: boolean;
   readonly gift: boolean;
   readonly event: boolean;
+  /** True when the wpcost block exists only in the materialized mod packs, not in stock. */
+  readonly isModVehicle?: boolean;
+  /** True for the editable AI version `<originalId>__wto_ai`. */
+  readonly isAiVersion?: boolean;
+  /** The player/base vehicle id an AI version belongs to. */
+  readonly aiOf?: string;
+  /** AI pool categories this vehicle matches (base vehicles only; inherited by the AI version). */
+  readonly aiCategories?: readonly AiPoolCategory[];
+  readonly aiCategory?: AiPoolCategory;
+  readonly aiBotClass?: 'tanks' | 'aircrafts' | 'ships' | null;
+  readonly goldenEagles?: number;
+  readonly researchType?: string;
+  readonly onlyShownWhenOwned?: boolean;
+  readonly partsCount?: number;
   readonly requires?: string;
   readonly catalogueRef: CatalogueVehicleView;
   readonly currentValues: Record<string, number>;
@@ -688,7 +1067,15 @@ function canonicalizeWeaponBlkPath(rawPath: string, weaponLangMap?: Map<string, 
  * therefore indexed (see `indexUnitNames`), and both the panel's search aliases and the AI clone
  * names read that one index.
  */
-export function loadLocalizationFromLang(gameFolder: string): CombinedLangData {
+export interface LoadLocalizationOptions {
+  /**
+   * Fill unit names missing from the stock language pack from the launcher's materialized pack.
+   * Needed for vehicles added by other mods, whose names do not exist in stock at all.
+   */
+  readonly includeActiveUnitNames?: boolean;
+}
+
+export function loadLocalizationFromLang(gameFolder: string, options?: LoadLocalizationOptions): CombinedLangData {
   const weapons = new Map<string, WeaponLangEntry>();
   let units = new Map<string, UnitLangEntry>();
   let unitsHeader: readonly string[] = [];
@@ -715,6 +1102,30 @@ export function loadLocalizationFromLang(gameFolder: string): CombinedLangData {
       }
     }
     ({ units, unitsHeader } = indexUnitNames(tables));
+
+    // A mod vehicle's name only exists in the materialized pack (stock lang tables never know it).
+    // Keep stock rows authoritative for stock vehicles, and use the active pack only to fill gaps.
+    if (options?.includeActiveUnitNames && activePath !== chosenPath && existsSync(activePath)) {
+      try {
+        const activeArchive = readArchive(readFileSync(activePath));
+        const activeTables: LocalizationTableInput[] = [];
+        for (const key of activeArchive.files.keys()) {
+          const low = key.toLowerCase();
+          if (!low.startsWith('lang/') || !low.endsWith('.csv')) continue;
+          try {
+            activeTables.push({ table: low, text: Buffer.from(getFile(activeArchive, key)).toString('utf8') });
+          } catch {
+            // Ignore one unreadable localization table; other tables may still name the unit.
+          }
+        }
+        const activeUnits = indexUnitNames(activeTables).units;
+        for (const [unitId, entry] of activeUnits) {
+          if (!units.has(unitId)) units.set(unitId, entry);
+        }
+      } catch {
+        // Fall back to stock names when the active language pack cannot be read.
+      }
+    }
 
     // 2. lang/units_weaponry.csv
     const wepKey = keys.find((k) => k.toLowerCase() === 'lang/units_weaponry.csv');
@@ -782,7 +1193,7 @@ function createEmptyStore(): VehicleEditorStore {
     profiles: {
       default: { name: '默认方案 / Default', updatedAt: new Date().toISOString(), vehicles: {}, globals: {} },
     },
-    settings: { privateWeapons: true, excludeModifiedFromAi: true },
+    settings: { privateWeapons: true, excludeModifiedFromAi: true, aiPool: createDefaultAiPoolSettings() },
     vehicles: {},
     globals: {},
     baselines: {},
@@ -1150,6 +1561,9 @@ function readStore(storage: ServerModContextView['storage']): VehicleEditorStore
     }
     if (typeof s.excludeModifiedFromAi === 'boolean') {
       store.settings.excludeModifiedFromAi = s.excludeModifiedFromAi;
+    }
+    if (s.aiPool !== undefined) {
+      store.settings.aiPool = sanitizeAiPoolSettings(s.aiPool);
     }
   }
 
@@ -1568,6 +1982,270 @@ export function toAiCloneId(vehId: string): string {
   return `${vehId}${AI_CLONE_SUFFIX}`;
 }
 
+/** True for `<vehId>__wto_ai` (never the empty prefix). */
+export function isAiCloneId(id: string): boolean {
+  const low = id.toLowerCase();
+  return low.endsWith(AI_CLONE_SUFFIX) && low.length > AI_CLONE_SUFFIX.length;
+}
+
+/** The player/base id behind an AI-version id; other ids are returned unchanged. */
+export function aiBaseId(id: string): string {
+  return isAiCloneId(id) ? id.slice(0, -AI_CLONE_SUFFIX.length) : id;
+}
+
+export interface AiBaselineFile {
+  /** AI-owned path (unit / FM / preset / sensor copy). */
+  readonly path: string;
+  readonly tree: BlkBlock;
+  readonly kind: 'unit' | 'fm' | 'preset' | 'sensor';
+  /** Untouched source path the copy was made from (lowercase). */
+  readonly sourcePath?: string;
+}
+
+/**
+ * Complete baseline of one editable AI version, built from untouched stock or source-mod data.
+ * Every preset/sensor reference in the unit tree is redirected to an AI-owned copy, so edits to the
+ * AI version can never leak into the player version (and vice versa).
+ */
+export interface AiClonePlan {
+  readonly baseId: string;
+  readonly aiId: string;
+  readonly aiIdLow: string;
+  readonly isModVehicle: boolean;
+  readonly sourceUnitBlk: string;
+  readonly unitPath: string;
+  fmPath?: string;
+  /** Lowercase AI path -> baseline file. Extra copies added later for AI-side slot swaps. */
+  readonly files: Map<string, AiBaselineFile>;
+  /** Lowercase source preset/sensor path -> AI copy path. */
+  readonly presetMap: Map<string, string>;
+  readonly sensorMap: Map<string, string>;
+  failed: boolean;
+  readonly warnings: string[];
+  readonly infantryAiUnitTemplate?: string;
+  readonly infantrySourceUnitTemplate?: string;
+}
+
+export interface AiPlanOptions {
+  /** Full clone: every referenced preset/sensor gets an AI copy (AI version / read path). */
+  readonly full: boolean;
+  /** For a player-edit-only clone, the directly edited targets whose refs need AI copies. */
+  readonly targets?: ReadonlySet<string>;
+  readonly hasTemplate?: (name: string) => boolean;
+}
+
+function normalizeBlkRef(value: unknown): string {
+  return typeof value === 'string' ? value.trim().replaceAll('\\', '/').replace(/^\/+/, '').toLowerCase() : '';
+}
+
+/** Visit every parameter of a tree (weapon/preset/sensor refs can sit in nested blocks). */
+export function visitBlkParams(block: BlkBlock, visit: (param: BlkParam) => void): void {
+  for (const param of block.params) visit(param);
+  for (const child of block.blocks) visitBlkParams(child, visit);
+}
+
+/**
+ * Build an AI-version baseline plan. `readOriginTree` must return untouched source-mod/stock data,
+ * never the materialized active pack (which carries player-facing patches).
+ */
+export function buildAiClonePlan(
+  baseId: string,
+  sourceUnitBlk: string,
+  aiId: string,
+  isModVehicle: boolean,
+  readOriginTree: (blkPath: string) => BlkBlock | undefined,
+  options: AiPlanOptions,
+): AiClonePlan {
+  const aiIdLow = aiId.toLowerCase();
+  const files = new Map<string, AiBaselineFile>();
+  const presetMap = new Map<string, string>();
+  const sensorMap = new Map<string, string>();
+  const warnings: string[] = [];
+  const unitDir = sourceUnitBlk.slice(0, sourceUnitBlk.lastIndexOf('/'));
+  const unitPath = `${unitDir}/${aiIdLow}.blk`;
+  let failed = false;
+  let fmPathOut: string | undefined;
+
+  const origin = readOriginTree(sourceUnitBlk);
+  if (!origin) {
+    return {
+      baseId, aiId, aiIdLow, isModVehicle, sourceUnitBlk, unitPath, files, presetMap, sensorMap,
+      failed: true, warnings: [`AI clone skipped for ${baseId}: untouched unit BLK ${sourceUnitBlk} was not found`],
+    };
+  }
+  const unitTree = cloneBlock(origin);
+  const queue: Array<{ readonly path: string; readonly tree: BlkBlock }> = [{ path: unitPath, tree: unitTree }];
+
+  const copyRef = (sourcePath: string, kind: 'preset' | 'sensor'): string | undefined => {
+    const map = kind === 'preset' ? presetMap : sensorMap;
+    if (map.has(sourcePath)) return map.get(sourcePath);
+    const outDir = kind === 'preset' ? 'gamedata/flightmodels/weaponpresets/wto_ai' : 'gamedata/sensors/wto_ai';
+    const base = basename(sourcePath);
+    let out = `${outDir}/${aiIdLow}_${base}`;
+    let n = 2;
+    while (files.has(out) && files.get(out)?.sourcePath !== sourcePath) {
+      out = `${outDir}/${aiIdLow}_${n}_${base}`;
+      n++;
+    }
+    const tree = readOriginTree(sourcePath);
+    if (!tree) {
+      warnings.push(`AI clone ${aiId}: untouched referenced BLK ${sourcePath} was not found`);
+      // A player-edit-only mod-vehicle clone must not be written half-resolved (the player's
+      // modified copy would then leak through that reference). Full AI-version plans keep the
+      // shared reference and warn instead, so the rest of the AI version stays editable.
+      if (!options.full && isModVehicle) failed = true;
+      return undefined;
+    }
+    files.set(out, { path: out, tree, kind, sourcePath });
+    map.set(sourcePath, out);
+    queue.push({ path: out, tree });
+    return out;
+  };
+
+  // FM copy for aircraft/helicopters: the AI unit points at fm/<aiId>.blk.
+  if (sourceUnitBlk.startsWith('gamedata/flightmodels/')) {
+    const fmParam = unitTree.params.find((p) => p.name.toLowerCase() === 'fmfile' && p.value.type === 'string');
+    const fmRelRaw = fmParam && typeof fmParam.value.value === 'string'
+      ? fmParam.value.value.trim().replaceAll('\\', '/').replace(/^\/+/, '')
+      : `fm/${baseId.toLowerCase()}.blk`;
+    const stockFmPath = fmRelRaw.toLowerCase().startsWith('gamedata/')
+      ? fmRelRaw.toLowerCase()
+      : `gamedata/flightmodels/${fmRelRaw.toLowerCase()}`;
+    const fmTree = readOriginTree(stockFmPath);
+    if (fmTree) {
+      const fmPath = `gamedata/flightmodels/fm/${aiIdLow}.blk`;
+      files.set(fmPath, { path: fmPath, tree: fmTree, kind: 'fm', sourcePath: stockFmPath });
+      setParam(unitTree, fmParam ? fmParam.name : 'fmFile', { type: 'string', value: `fm/${aiIdLow}.blk` });
+      fmPathOut = fmPath;
+    } else {
+      warnings.push(`AI clone ${aiId}: untouched FM BLK ${stockFmPath} was not found`);
+      if (!options.full && isModVehicle) failed = true;
+    }
+  }
+
+  // Redirect every preset/sensor reference. A player-edit-only clone only redirects the references
+  // the player directly patched (keeping the launcher artifact count small); AI-version plans clone
+  // all of them so the whole vehicle is independently editable.
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    visitBlkParams(current.tree, (param) => {
+      if (param.name.toLowerCase() !== 'blk' || param.value.type !== 'string') return;
+      const ref = normalizeBlkRef(param.value.value);
+      if (ref.includes('/wto_ai/')) return;
+      let kind: 'preset' | 'sensor' | undefined;
+      if (ref.startsWith('gamedata/flightmodels/weaponpresets/') && ref.endsWith('.blk')) kind = 'preset';
+      else if (ref.startsWith('gamedata/sensors/') && ref.endsWith('.blk')) kind = 'sensor';
+      if (!kind) return;
+      if (!options.full && !options.targets?.has(ref)) return;
+      const aiRef = copyRef(ref, kind);
+      if (aiRef) param.value = { type: 'string', value: aiRef };
+    });
+  }
+
+  // Infantry: its own unit template so the AI clone never references the player's private template.
+  let infantrySourceUnitTemplate: string | undefined;
+  let infantryAiUnitTemplate: string | undefined;
+  if (sourceUnitBlk.startsWith('gamedata/units/humans/')) {
+    const ecsParam = unitTree.params.find((p) => p.name === 'ecsTemplate' && p.value.type === 'string');
+    const ecsValue = ecsParam && typeof ecsParam.value.value === 'string' ? ecsParam.value.value : '';
+    const spawnerPrefix = 'squad_spawner+';
+    const stockUnitTemplate = ecsValue.startsWith(spawnerPrefix) ? ecsValue.slice(spawnerPrefix.length).trim() : '';
+    const aiUnitTemplate = aiIdLow + '_unit';
+    if (SAFE_TEMPLATE_NAME_RE.test(stockUnitTemplate)
+      && SAFE_TEMPLATE_NAME_RE.test(aiUnitTemplate)
+      && (options.hasTemplate ? options.hasTemplate(stockUnitTemplate) : true)
+      && !(options.hasTemplate ? options.hasTemplate(aiUnitTemplate) : false)) {
+      infantrySourceUnitTemplate = stockUnitTemplate;
+      infantryAiUnitTemplate = aiUnitTemplate;
+      setParam(unitTree, 'ecsTemplate', { type: 'string', value: spawnerPrefix + aiUnitTemplate });
+    }
+  }
+
+  files.set(unitPath, { path: unitPath, tree: unitTree, kind: 'unit', sourcePath: sourceUnitBlk.toLowerCase() });
+  return {
+    baseId, aiId, aiIdLow, isModVehicle, sourceUnitBlk, unitPath,
+    ...(fmPathOut ? { fmPath: fmPathOut } : {}),
+    files, presetMap, sensorMap, failed, warnings,
+    ...(infantryAiUnitTemplate ? { infantryAiUnitTemplate, infantrySourceUnitTemplate } : {}),
+  };
+}
+
+/**
+ * Add AI copies for preset/sensor references introduced by the AI version itself (slot swaps in
+ * structured ops, or references inside an AI-owned raw BLK). `readOriginTree` must return untouched
+ * source-mod/stock data. Mutates `plan` and its maps so later op/raw-value rewriting can point at
+ * the AI-owned copies.
+ */
+export function extendAiPlanWithRefs(
+  plan: AiClonePlan,
+  entry: StoredVehicleOverrides | undefined,
+  readOriginTree: (blkPath: string) => BlkBlock | undefined,
+): void {
+  if (!entry) return;
+  const addCopy = (sourcePath: string, kind: 'preset' | 'sensor'): string | undefined => {
+    const map = kind === 'preset' ? plan.presetMap : plan.sensorMap;
+    if (map.has(sourcePath)) return map.get(sourcePath);
+    const outDir = kind === 'preset' ? 'gamedata/flightmodels/weaponpresets/wto_ai' : 'gamedata/sensors/wto_ai';
+    const base = basename(sourcePath);
+    let out = `${outDir}/${plan.aiIdLow}_${base}`;
+    let n = 2;
+    while (plan.files.has(out) && plan.files.get(out)?.sourcePath !== sourcePath) {
+      out = `${outDir}/${plan.aiIdLow}_${n}_${base}`;
+      n++;
+    }
+    const tree = readOriginTree(sourcePath);
+    if (!tree) {
+      plan.warnings.push(`AI version ${plan.aiId}: untouched referenced BLK ${sourcePath} was not found`);
+      return undefined;
+    }
+    plan.files.set(out, { path: out, tree, kind, sourcePath });
+    map.set(sourcePath, out);
+    // A copied dependency can itself reference further presets/sensors; keep those AI-owned too.
+    const queue: BlkBlock[] = [tree];
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      visitBlkParams(current, (param) => {
+        if (param.name.toLowerCase() !== 'blk' || param.value.type !== 'string') return;
+        const ref = normalizeBlkRef(param.value.value);
+        if (ref.includes('/wto_ai/')) return;
+        let nestedKind: 'preset' | 'sensor' | undefined;
+        if (ref.startsWith('gamedata/flightmodels/weaponpresets/') && ref.endsWith('.blk')) nestedKind = 'preset';
+        else if (ref.startsWith('gamedata/sensors/') && ref.endsWith('.blk')) nestedKind = 'sensor';
+        if (!nestedKind) return;
+        const nested = addCopy(ref, nestedKind);
+        if (nested) param.value = { type: 'string', value: nested };
+      });
+    }
+    return out;
+  };
+
+  for (const patch of entry.aces) {
+    for (const op of patch.ops) {
+      if (op.name.toLowerCase() !== 'blk' || op.type !== 'string' || typeof op.value !== 'string') continue;
+      const ref = normalizeBlkRef(op.value);
+      if (ref.includes('/wto_ai/')) continue;
+      if (ref.startsWith('gamedata/flightmodels/weaponpresets/') && ref.endsWith('.blk')) addCopy(ref, 'preset');
+      else if (ref.startsWith('gamedata/sensors/') && ref.endsWith('.blk')) addCopy(ref, 'sensor');
+    }
+  }
+  for (const [rawPath, rawText] of Object.entries(entry.acesRawTexts ?? {})) {
+    if (typeof rawText !== 'string' || rawText.length === 0) continue;
+    if (!plan.files.has(normalizeBlkRef(rawPath))) continue;
+    try {
+      const tree = parseBlkText(rawText);
+      visitBlkParams(tree, (param) => {
+        if (param.name.toLowerCase() !== 'blk' || param.value.type !== 'string') return;
+        const ref = normalizeBlkRef(param.value.value);
+        if (ref.includes('/wto_ai/')) return;
+        if (ref.startsWith('gamedata/flightmodels/weaponpresets/') && ref.endsWith('.blk')) addCopy(ref, 'preset');
+        else if (ref.startsWith('gamedata/sensors/') && ref.endsWith('.blk')) addCopy(ref, 'sensor');
+      });
+    } catch {
+      // Malformed raw text is already rejected on save; ignore it here.
+    }
+  }
+}
+
 /**
  * The vehicle's own unit / FM-model BLK among `blks`: the first entry that is not a weapon,
  * flight-model (`fm/`), sensor or legacy weapon-preset file. Shared by the private-weapon host
@@ -1732,6 +2410,7 @@ function resolvePrimaryStockUnitBlk(vehId: string, inspector: VehicleBlkInspecto
     // never gets a stock __wto_ai clone and AI keeps flying the player's modified stats.
     `gamedata/units/humans/${low}.blk`,
     `gamedata/units/ships/${low}.blk`,
+    `gamedata/units/wheeled_vehicles/${low}.blk`,
   ];
   for (const c of candidates) {
     if (inspector.hasAcesBlk(c) === true) return c;
@@ -1739,28 +2418,83 @@ function resolvePrimaryStockUnitBlk(vehId: string, inspector: VehicleBlkInspecto
   return undefined;
 }
 
-function scanBootReadyAiClones(modDir: string): Set<string> {
+/** Resolve a vehicle unit BLK for AI cloning, allowing mod vehicles with nonstandard paths. */
+function resolveAiUnitBlk(vehId: string, inspector: VehicleBlkInspector, allowModFallback = false): string | undefined {
+  const standard = resolvePrimaryStockUnitBlk(vehId, inspector);
+  if (standard || !allowModFallback || typeof inspector.findVehicleAcesBlks !== 'function') return standard;
+  return inspector.findVehicleAcesBlks(vehId).find((path) => {
+    const low = path.toLowerCase();
+    return (low.startsWith('gamedata/units/') || low.startsWith('gamedata/flightmodels/'))
+      && !low.includes('/weapons/')
+      && !low.includes('/flightmodels/fm/')
+      && !low.includes('/sensors/')
+      && !low.includes('/weaponpresets/');
+  });
+}
+
+export interface AiSourceContext {
+  readonly baseId: string;
+  readonly isModVehicle: boolean;
+  readonly sourceUnitBlk: string;
+  /** Untouched source-mod/stock tree; never the materialized active pack. */
+  readOriginTree(blkPath: string): BlkBlock | undefined;
+}
+
+/**
+ * Resolve the untouched baseline source for an AI version: stock packs for stock vehicles, or the
+ * enabled source mod's `client/packs` for mod vehicles. The active pack is never read here.
+ */
+export function resolveAiSourceContext(
+  baseId: string,
+  inspector: VehicleBlkInspector,
+  modSource: ModSourceReader,
+): AiSourceContext | undefined {
+  const isModVehicle = typeof inspector.isModVehicle === 'function' && inspector.isModVehicle(baseId) === true;
+  // For mod vehicles resolve the unit path directly from the enabled source packs, never from
+  // the materialized active pack (which already contains this editor's previous patches). This
+  // also keeps the inspector's origin-aware vehicle discovery from recursing back into here.
+  const sourceUnitBlk = isModVehicle
+    ? modSource.findVehicleUnitBlkPath(baseId)
+    : resolveAiUnitBlk(baseId, inspector, false);
+  if (!sourceUnitBlk) return undefined;
+  const readOriginTree = (blkPath: string): BlkBlock | undefined => {
+    if (!isModVehicle) return inspector.readStockAcesBlkTree(blkPath);
+    return modSource.readTreeForUnit(
+      sourceUnitBlk,
+      blkPath,
+      (path) => inspector.readStockAcesBlkTree(path),
+    )?.tree;
+  };
+  return { baseId, isModVehicle, sourceUnitBlk, readOriginTree };
+}
+
+export function scanBootReadyAiClones(modDir: string): Set<string> {
   const ready = new Set<string>();
   const acesRoot = join(modDir, 'client', 'packs', 'aces.vromfs.bin');
-  const dirs = [
-    join(acesRoot, 'gamedata', 'units', 'tankmodels'),
-    join(acesRoot, 'gamedata', 'flightmodels'),
-    join(acesRoot, 'gamedata', 'units', 'ships'),
-    join(acesRoot, 'gamedata', 'units', 'humans'),
-  ];
   const suffixBlk = `${AI_CLONE_SUFFIX}.blk`;
-  for (const d of dirs) {
-    if (!existsSync(d)) continue;
+  // Walk the whole editor pack overlay: mod vehicles can live in nonstandard unit directories.
+  // The FM clone also ends in __wto_ai.blk but is not the unit BLK bots resolve by name.
+  const stack = [acesRoot];
+  while (stack.length > 0) {
+    const dir = stack.pop()!;
+    let entries;
     try {
-      for (const ent of readdirSync(d, { withFileTypes: true })) {
-        if (!ent.isFile()) continue;
-        const low = ent.name.toLowerCase();
-        if (low.endsWith(suffixBlk)) {
-          ready.add(low.slice(0, -suffixBlk.length));
-        }
-      }
+      entries = readdirSync(dir, { withFileTypes: true });
     } catch {
-      // Ignore unreadable dir
+      continue;
+    }
+    for (const ent of entries) {
+      const full = join(dir, ent.name);
+      if (ent.isDirectory()) {
+        stack.push(full);
+        continue;
+      }
+      if (!ent.isFile()) continue;
+      const low = ent.name.toLowerCase();
+      if (!low.endsWith(suffixBlk)) continue;
+      const rel = relative(acesRoot, full).replaceAll('\\', '/').toLowerCase();
+      if (rel.startsWith('gamedata/flightmodels/fm/')) continue;
+      ready.add(low.slice(0, -suffixBlk.length));
     }
   }
   return ready;
@@ -1821,18 +2555,23 @@ export function syncClientBlkPatches(
   // 1. char.vromfs.bin/config/wpcost.blk.patch.jsonc (written after aces scan so swapped gun belts can be injected)
   const wpcostOps: SerializedBlkOp[] = [];
   const sortedIds = Object.keys(store.vehicles).sort();
+  const enableAiStockClones = store.settings.excludeModifiedFromAi !== false;
+  // When AI isolation is off the bot uses the player version; AI-version records stay stored but
+  // must not write AI-only patches against baselines that are not materialized.
+  const processedIds = enableAiStockClones ? sortedIds : sortedIds.filter((id) => !isAiCloneId(id));
   const plan = createPatchWritePlan();
 
-  for (const vehId of sortedIds) {
+  for (const vehId of processedIds) {
     if (validVehicleIds.size > 0 && !validVehicleIds.has(vehId)) continue;
     const entry = store.vehicles[vehId];
     if (!entry) continue;
     const hasWpcostEdits = (typeof entry.wpcostRawText === 'string' && entry.wpcostRawText.length > 0)
       || Object.keys(entry.wpcost).length > 0
       || entry.wpcostRaw.length > 0;
+    const wpcostBaseId = isAiCloneId(vehId) ? aiBaseId(vehId) : vehId;
     // setParam/removeBlock against a block the stock economy file does not hold throws inside
     // pack-overlay and fails the whole client pack build, so a target absent from stock gets no patch.
-    if (hasWpcostEdits && inspector.hasWpcostBlock(vehId) === false) {
+    if (hasWpcostEdits && inspector.hasWpcostBlock(wpcostBaseId) === false) {
       skippedTargets.add(`config/wpcost.blk:${vehId}`);
       continue;
     }
@@ -1856,7 +2595,7 @@ export function syncClientBlkPatches(
       });
     }
     if (entry.wpcostRaw.length > 0) {
-      const stockBlock = inspector.readStockWpcostVehicleBlock(vehId);
+      const stockBlock = inspector.readStockWpcostVehicleBlock(wpcostBaseId);
       if (stockBlock) {
         const prepared = preparePatchOpsForBlkTree(
           stockBlock,
@@ -1884,9 +2623,16 @@ export function syncClientBlkPatches(
   const desiredPrivateRelPaths = new Set<string>();
   const desiredRawBlkRelPaths = new Set<string>();
   const usePrivateWeapons = store.settings.privateWeapons !== false;
+  let currentOpOwnerVehicle: string | undefined;
+  const genericOpsOwnerByTarget = new Map<string, string>();
+  const readVehicleBaselineAcesTree = (vehicleId: string, blkPath: string): BlkBlock | undefined =>
+    typeof inspector.readBaselineAcesBlkTreeForVehicle === 'function'
+      ? inspector.readBaselineAcesBlkTreeForVehicle(vehicleId, blkPath)
+      : inspector.readStockAcesBlkTree(blkPath);
 
   const pushOp = (targetBlk: string, op: GenericBlkOpSpec): void => {
     const key = targetBlk.replaceAll('\\', '/').toLowerCase();
+    if (currentOpOwnerVehicle) genericOpsOwnerByTarget.set(key, currentOpOwnerVehicle);
     let opMap = genericOpsByTarget.get(key);
     if (!opMap) {
       opMap = new Map<string, GenericBlkOpSpec>();
@@ -1906,16 +2652,124 @@ export function syncClientBlkPatches(
     else extraOpsByTarget.set(key, [op]);
   };
 
-  for (const vehId of sortedIds) {
+  // 3. AI versions: every vehicle the player or the AI version changed gets an editable
+  // `<id>__wto_ai` baseline. A clone is needed for player economy-only edits too, so the player's
+  // wpcost edits never leak into bots (the bot entry is redirected to the AI version). The clone's
+  // baseline always comes from untouched stock/source-mod data; AI-version edits are written later
+  // as patches against the AI-owned paths, not baked into this baseline.
+  const desiredAiCloneRelPaths = new Set<string>();
+  const aiClonedVehicleIds: string[] = [];
+  const aiPlanByBase = new Map<string, AiClonePlan>();
+  const aiPlanByPath = new Map<string, AiClonePlan>();
+  let modSourceReader: ModSourceReader | undefined;
+  const getModSourceReader = (): ModSourceReader => {
+    modSourceReader ??= new ModSourceReader(inspector.gameFolder, modDir);
+    return modSourceReader;
+  };
+
+  if (enableAiStockClones) {
+    const playerEditedBaseIds = new Set<string>();
+    const aiEditedBaseIds = new Set<string>();
+    for (const [entryId, entry] of Object.entries(store.vehicles)) {
+      if (!hasAnyVehicleOverride(entry)) continue;
+      if (isAiCloneId(entryId)) aiEditedBaseIds.add(aiBaseId(entryId));
+      else playerEditedBaseIds.add(entryId);
+    }
+    const cloneBaseIds = new Set<string>([...playerEditedBaseIds, ...aiEditedBaseIds]);
+
+    for (const baseId of [...cloneBaseIds].sort()) {
+      if (validVehicleIds.size > 0 && !validVehicleIds.has(baseId)) continue;
+      const playerEntry = store.vehicles[baseId];
+      const aiId = toAiCloneId(baseId);
+      const aiEntry = store.vehicles[aiId];
+      if (!playerEntry && !aiEntry) continue;
+
+      const source = resolveAiSourceContext(baseId, inspector, getModSourceReader());
+      if (!source) {
+        warnings.push(`AI clone skipped for ${baseId}: no unit BLK was found`);
+        continue;
+      }
+      const rawTextKeys = playerEntry?.acesRawTexts ? Object.keys(playerEntry.acesRawTexts) : [];
+      const targets = new Set<string>([
+        ...(playerEntry?.aces ?? []).map((p) => p.targetBlk.replaceAll('\\', '/').toLowerCase()),
+        ...rawTextKeys.map((k) => k.replaceAll('\\', '/').toLowerCase()),
+      ]);
+      // An explicit AI version is always cloned fully (all presets/sensors copied) so every AI
+      // page edits AI-owned files and the read/write plans agree. Player-edit-only clones stay
+      // minimal: only the references the player directly patched get AI copies.
+      const full = aiEntry !== undefined;
+      const aiPlan = buildAiClonePlan(
+        baseId,
+        source.sourceUnitBlk,
+        aiId,
+        source.isModVehicle,
+        source.readOriginTree,
+        { full, targets, hasTemplate: (name) => inspector.findTemplateFile(name) !== undefined },
+      );
+      if (aiEntry) extendAiPlanWithRefs(aiPlan, aiEntry, source.readOriginTree);
+      if (aiPlan.failed) {
+        for (const warning of aiPlan.warnings) warnings.push(warning);
+        continue;
+      }
+      for (const file of aiPlan.files.values()) {
+        desiredAiCloneRelPaths.add(file.path.toLowerCase());
+        aiPlanByPath.set(file.path.toLowerCase(), aiPlan);
+        plan.writes.set(join(acesRoot, ...file.path.toLowerCase().split('/')), encodeBlk(file.tree));
+      }
+      if (aiPlan.infantryAiUnitTemplate) {
+        const hasAiGunEdit = aiEntry?.infantryGun !== undefined
+          && (aiEntry.infantryGun.gunOps.length > 0 || aiEntry.infantryGun.bulletOps.length > 0);
+        if (!hasAiGunEdit) {
+          const aiUnitBlock: BlkBlock = {
+            name: '',
+            params: [
+              { name: '_use', value: { type: 'string', value: aiPlan.infantrySourceUnitTemplate ?? '' } },
+              { name: 'unit__className', value: { type: 'string', value: 'humans/' + aiPlan.aiIdLow } },
+              { name: 'unit_crew__template', value: { type: 'string', value: aiPlan.infantryAiUnitTemplate } },
+            ],
+            blocks: [],
+          };
+          pushExtraOp('templates/inf/human_units.blk', {
+            op: 'addBlock',
+            path: [],
+            name: aiPlan.infantryAiUnitTemplate,
+            block: blkBlockToBlueprint(aiUnitBlock),
+          });
+        }
+        // When the AI version has its own gun edit, the AI infantry section below adds the
+        // template with the private AI weapon slots instead (never a plain stock-gun inherit).
+      }
+      aiPlanByBase.set(baseId.toLowerCase(), aiPlan);
+      aiClonedVehicleIds.push(baseId);
+    }
+  }
+
+  for (const vehId of processedIds) {
     if (validVehicleIds.size > 0 && !validVehicleIds.has(vehId)) continue;
     const entry = store.vehicles[vehId];
     if (!entry) continue;
+    currentOpOwnerVehicle = vehId;
+    const aiVehicle = isAiCloneId(vehId);
+    const aiPlan = aiVehicle ? aiPlanByBase.get(aiBaseId(vehId).toLowerCase()) : undefined;
+    // AI-version ops target AI-owned paths whose baseline only exists when the clone plan succeeded.
+    if (aiVehicle && !aiPlan) continue;
+    const privateMode = usePrivateWeapons || aiVehicle;
+    const normalizeAiRefOp = (op: GenericBlkOpSpec): GenericBlkOpSpec => {
+      if (!aiPlan || op.name.toLowerCase() !== 'blk' || op.type !== 'string' || typeof op.value !== 'string') return op;
+      const ref = normalizeBlkRef(op.value);
+      let kind: 'preset' | 'sensor' | undefined;
+      if (ref.startsWith('gamedata/flightmodels/weaponpresets/') && ref.endsWith('.blk')) kind = 'preset';
+      else if (ref.startsWith('gamedata/sensors/') && ref.endsWith('.blk')) kind = 'sensor';
+      if (!kind) return op;
+      const mapped = kind === 'preset' ? aiPlan.presetMap.get(ref) : aiPlan.sensorMap.get(ref);
+      return mapped ? { ...op, value: mapped } : op;
+    };
 
     // Resolve this vehicle's host BLKs (primary unit model BLK + any legacy weaponPresets/*.blk)
     const weaponHostBlks: string[] = [];
     const hasWeaponEdit = entry.aces.some((p) => p.targetBlk.startsWith('gamedata/weapons/'))
       || Object.keys(entry.acesRawTexts ?? {}).some((k) => k.toLowerCase().startsWith('gamedata/weapons/'));
-    if (usePrivateWeapons && hasWeaponEdit) {
+    if (privateMode && hasWeaponEdit) {
       const blks = inspector.findVehicleAcesBlks(vehId);
       const primaryUnitBlk = findPrimaryUnitBlk(blks);
       if (primaryUnitBlk) weaponHostBlks.push(primaryUnitBlk);
@@ -1953,18 +2807,18 @@ export function syncClientBlkPatches(
 
     // Pass 1: push non-weapon patches (including user's unit & preset blk ops) first
     for (const patch of entry.aces) {
-      if (usePrivateWeapons && weaponHostBlks.length > 0 && patch.targetBlk.startsWith('gamedata/weapons/') && patch.ops.length > 0) {
+      if (privateMode && weaponHostBlks.length > 0 && patch.targetBlk.startsWith('gamedata/weapons/') && patch.ops.length > 0) {
         continue;
       }
       for (const op of patch.ops) {
-        pushOp(patch.targetBlk, op);
+        pushOp(patch.targetBlk, aiVehicle ? normalizeAiRefOp(op) : op);
       }
     }
 
     // Pass 2: clone weapon BLKs privately & redirect both direct host refs and 2-level container refs.
     // Also auto-sync `<weapon>.blk` <-> `<weapon>_default.blk` sibling pairs on the same vehicle so editing one
     // covers both stock wingtip (`_default`) and unlocked pylons in a single edit!
-    if (usePrivateWeapons && weaponHostBlks.length > 0) {
+    if (privateMode && weaponHostBlks.length > 0) {
       const explicitWeaponTargets = new Set([
         ...entry.aces
           .filter((p) => p.targetBlk.startsWith('gamedata/weapons/') && p.ops.length > 0)
@@ -2042,7 +2896,7 @@ export function syncClientBlkPatches(
           const hostLower = hostBlk.toLowerCase();
           const overriddenSet = userOverriddenByHost.get(hostLower) ?? new Set<string>();
           const stockRefs = inspector
-            .findWeaponBlkRefPaths(hostBlk, patch.targetBlk)
+            .findWeaponBlkRefPaths(hostBlk, patch.targetBlk, vehId)
             .filter((rp) => !overriddenSet.has(rp.join('/')));
           const swappedRefs = userReplacedByHostAndWeapon.get(hostLower)?.get(targetLower) ?? [];
           const combinedRefs = [...stockRefs, ...swappedRefs];
@@ -2055,7 +2909,7 @@ export function syncClientBlkPatches(
         const refsByContainer: Array<{ containerLower: string; refs: string[][] }> = [];
         let totalContainerRefCount = 0;
         for (const cLower of containerList) {
-          const cRefs = inspector.findWeaponBlkRefPaths(cLower, patch.targetBlk);
+          const cRefs = inspector.findWeaponBlkRefPaths(cLower, patch.targetBlk, vehId);
           if (cRefs.length > 0) {
             refsByContainer.push({ containerLower: cLower, refs: cRefs });
             totalContainerRefCount += cRefs.length;
@@ -2065,7 +2919,7 @@ export function syncClientBlkPatches(
         const hasAnyRef = totalRefCount > 0 || totalContainerRefCount > 0;
         const rawWeaponText = entry.acesRawTexts?.[targetLower] ?? autoRawSiblingText.get(targetLower);
         const stockTree = hasAnyRef
-          ? (rawWeaponText ? (() => { try { return parseBlkText(rawWeaponText); } catch { return inspector.readStockAcesBlkTree(patch.targetBlk); } })() : inspector.readStockAcesBlkTree(patch.targetBlk))
+          ? (rawWeaponText ? (() => { try { return parseBlkText(rawWeaponText); } catch { return readVehicleBaselineAcesTree(vehId, patch.targetBlk); } })() : readVehicleBaselineAcesTree(vehId, patch.targetBlk))
           : undefined;
         if (hasAnyRef && stockTree) {
           for (const op of patch.ops) {
@@ -2134,7 +2988,7 @@ export function syncClientBlkPatches(
           const hostLower = hostBlk.toLowerCase();
           const overriddenSet = userOverriddenByHost.get(hostLower) ?? new Set<string>();
           const stockRefs = inspector
-            .findWeaponBlkRefPaths(hostBlk, cLower)
+            .findWeaponBlkRefPaths(hostBlk, cLower, vehId)
             .filter((rp) => !overriddenSet.has(rp.join('/')));
           const swappedRefs = userReplacedByHostAndWeapon.get(hostLower)?.get(cLower) ?? [];
           const combinedRefs = [...stockRefs, ...swappedRefs];
@@ -2145,7 +2999,7 @@ export function syncClientBlkPatches(
         }
         const rawContainerText = entry.acesRawTexts?.[cLower];
         const cTree = totalHostRefs > 0
-          ? (rawContainerText ? (() => { try { return parseBlkText(rawContainerText); } catch { return inspector.readStockAcesBlkTree(cLower); } })() : inspector.readStockAcesBlkTree(cLower))
+          ? (rawContainerText ? (() => { try { return parseBlkText(rawContainerText); } catch { return readVehicleBaselineAcesTree(vehId, cLower); } })() : readVehicleBaselineAcesTree(vehId, cLower))
           : undefined;
         const explicitOps = explicitOpsByWeapon.get(cLower) ?? [];
         const childRedirs = containerChildRedirects.get(cLower) ?? [];
@@ -2283,7 +3137,7 @@ export function syncClientBlkPatches(
       }
       const iconParamSet = new Set<string>();
       for (const gunPath of swappedGunPaths) {
-        const gunTree = inspector.readStockAcesBlkTree(gunPath);
+        const gunTree = readVehicleBaselineAcesTree(vehId, gunPath);
         if (!gunTree) continue;
         const weaponName = (gunPath.split('/').pop() ?? '').replace(/\.blk$/i, '');
         // A vehicle that carries this gun natively decides which belts are listed (a belt that only repeats
@@ -2345,118 +3199,14 @@ export function syncClientBlkPatches(
   }
 
   const wpcostPatchPath = join(modDir, 'client', 'packs', 'char.vromfs.bin', 'config', 'wpcost.blk.patch.jsonc');
-  // 3. Stock AI vehicle clones (Option A): for every vehicle with aces edits, clone its untouched
-  // stock unit/FM/preset/sensor BLKs as `<vehId>__wto_ai` so AI spawns full-diversity stock units!
-  const desiredAiCloneRelPaths = new Set<string>();
-  const aiClonedVehicleIds: string[] = [];
-  const enableAiStockClones = store.settings.excludeModifiedFromAi !== false;
-
-  if (enableAiStockClones) {
-    for (const vehId of sortedIds) {
-      if (validVehicleIds.size > 0 && !validVehicleIds.has(vehId)) continue;
-      const entry = store.vehicles[vehId];
-      const rawTextKeys = entry?.acesRawTexts ? Object.keys(entry.acesRawTexts) : [];
-      const hasInfantryGunEdit = entry?.infantryGun !== undefined
-        && (entry.infantryGun.gunOps.length > 0 || entry.infantryGun.bulletOps.length > 0);
-      if (!entry || (entry.aces.length === 0 && rawTextKeys.length === 0 && !hasInfantryGunEdit)) continue;
-      const stockUnitBlk = resolvePrimaryStockUnitBlk(vehId, inspector);
-      if (!stockUnitBlk) continue;
-      const unitTree = inspector.readStockAcesBlkTree(stockUnitBlk);
-      if (!unitTree) continue;
-
-      const aiId = toAiCloneId(vehId);
-      const aiIdLow = aiId.toLowerCase();
-      const patchedTargetsLow = new Set([
-        ...entry.aces.map((p) => p.targetBlk.replaceAll('\\', '/').toLowerCase()),
-        ...rawTextKeys.map((k) => k.replaceAll('\\', '/').toLowerCase()),
-      ]);
-
-      // For aircraft/helicopters, clone stock FM BLK and point fmFile to fm/<aiId>.blk
-      if (stockUnitBlk.startsWith('gamedata/flightmodels/')) {
-        const fmParam = unitTree.params.find((p) => p.name.toLowerCase() === 'fmfile' && p.value.type === 'string');
-        const fmRelRaw = fmParam && typeof fmParam.value.value === 'string'
-          ? fmParam.value.value.trim().replaceAll('\\', '/').replace(/^\/+/, '')
-          : `fm/${vehId.toLowerCase()}.blk`;
-        const stockFmPath = fmRelRaw.toLowerCase().startsWith('gamedata/')
-          ? fmRelRaw.toLowerCase()
-          : `gamedata/flightmodels/${fmRelRaw.toLowerCase()}`;
-        const fmTree = inspector.readStockAcesBlkTree(stockFmPath);
-        if (fmTree) {
-          const aiFmRel = `gamedata/flightmodels/fm/${aiIdLow}.blk`;
-          desiredAiCloneRelPaths.add(aiFmRel);
-          plan.writes.set(join(acesRoot, ...aiFmRel.split('/')), encodeBlk(fmTree));
-          setParam(unitTree, fmParam ? fmParam.name : 'fmFile', { type: 'string', value: `fm/${aiIdLow}.blk` });
-        }
-      }
-
-      // Infantry: give the AI clone its own unit template so the clone never references the
-      // player's private `<id>_ve_unit`. It inherits the untouched stock `<id>_unit`, i.e. the
-      // stock gun template, so AI squads keep original weapon values.
-      if (stockUnitBlk.startsWith('gamedata/units/humans/')) {
-        const ecsParam = unitTree.params.find((p) => p.name === 'ecsTemplate' && p.value.type === 'string');
-        const ecsValue = ecsParam && typeof ecsParam.value.value === 'string' ? ecsParam.value.value : '';
-        const spawnerPrefix = 'squad_spawner+';
-        const stockUnitTemplate = ecsValue.startsWith(spawnerPrefix) ? ecsValue.slice(spawnerPrefix.length).trim() : '';
-        const aiUnitTemplate = aiIdLow + '_unit';
-        if (SAFE_TEMPLATE_NAME_RE.test(stockUnitTemplate)
-          && SAFE_TEMPLATE_NAME_RE.test(aiUnitTemplate)
-          && inspector.findTemplateFile(stockUnitTemplate) !== undefined
-          && inspector.findTemplateFile(aiUnitTemplate) === undefined) {
-          const aiUnitBlock: BlkBlock = {
-            name: '',
-            params: [
-              { name: '_use', value: { type: 'string', value: stockUnitTemplate } },
-              { name: 'unit__className', value: { type: 'string', value: 'humans/' + aiIdLow } },
-              { name: 'unit_crew__template', value: { type: 'string', value: aiUnitTemplate } },
-            ],
-            blocks: [],
-          };
-          pushExtraOp('templates/inf/human_units.blk', {
-            op: 'addBlock',
-            path: [],
-            name: aiUnitTemplate,
-            block: blkBlockToBlueprint(aiUnitBlock),
-          });
-          setParam(unitTree, 'ecsTemplate', { type: 'string', value: spawnerPrefix + aiUnitTemplate });
-        }
-      }
-      // If player directly patched any weaponpreset or sensor BLK referenced by this unit, clone stock copy for AI
-      const redirectRefBlock = (parentBlockName: string, childBlockName: string, prefixDir: string, outSubDir: string): void => {
-        for (const containerBlk of unitTree.blocks) {
-          if (containerBlk.name.toLowerCase() !== parentBlockName) continue;
-          for (const child of containerBlk.blocks) {
-            if (child.name.toLowerCase() !== childBlockName) continue;
-            const blkP = child.params.find((p) => p.name.toLowerCase() === 'blk' && p.value.type === 'string');
-            if (!blkP || typeof blkP.value.value !== 'string') continue;
-            const refNorm = blkP.value.value.trim().replaceAll('\\', '/').replace(/^\/+/, '').toLowerCase();
-            if (!refNorm.startsWith(prefixDir) || !patchedTargetsLow.has(refNorm)) continue;
-            const refTree = inspector.readStockAcesBlkTree(refNorm);
-            if (!refTree) continue;
-            const aiRefRel = `${outSubDir}/${aiIdLow}_${basename(refNorm)}`;
-            desiredAiCloneRelPaths.add(aiRefRel);
-            plan.writes.set(join(acesRoot, ...aiRefRel.split('/')), encodeBlk(refTree));
-            blkP.value = { type: 'string', value: aiRefRel };
-          }
-        }
-      };
-      redirectRefBlock('weapon_presets', 'preset', 'gamedata/flightmodels/weaponpresets/', 'gamedata/flightmodels/weaponpresets/wto_ai');
-      redirectRefBlock('sensors', 'sensor', 'gamedata/sensors/', 'gamedata/sensors/wto_ai');
-
-      const unitDir = stockUnitBlk.slice(0, stockUnitBlk.lastIndexOf('/'));
-      const aiUnitRel = `${unitDir}/${aiIdLow}.blk`;
-      desiredAiCloneRelPaths.add(aiUnitRel);
-      plan.writes.set(join(acesRoot, ...aiUnitRel.split('/')), encodeBlk(unitTree));
-      aiClonedVehicleIds.push(vehId);
-    }
-  }
-
   // 2e. Per-unit infantry weapon isolation (player side).
   // The unit BLK keeps pointing at `squad_spawner+<id>_ve_unit`, a `_use` child of the stock unit
   // template that swaps only `human_weap__weapTemplates.primary` for a private gun template; that
   // private gun is itself a `_use` child of the stock gun template carrying just the edited fields.
   // Nothing global changes, so every other unit and every AI squad keeps the stock values.
   const infantryGunUnits: string[] = [];
-  for (const vehId of sortedIds) {
+  for (const vehId of processedIds) {
+    if (isAiCloneId(vehId)) continue; // AI versions have their own private AI gun templates below
     if (validVehicleIds.size > 0 && !validVehicleIds.has(vehId)) continue;
     const entry = store.vehicles[vehId];
     const edit = entry?.infantryGun;
@@ -2642,7 +3392,175 @@ export function syncClientBlkPatches(
     });
     infantryGunUnits.push(vehId);
   }
-  // Prepend stock wpcost cloneBlock ops BEFORE player wpcost edits so AI clones inherit untouched stock wpcost!
+
+  // 2f. AI-side infantry weapon isolation: an AI version with its own gun/bullet edits gets AI-owned
+  // private gun templates and an AI unit template that points at them, inheriting the untouched
+  // stock/mod gun chain. The player's private `_ve_` templates are never referenced.
+  const readOriginForAiVehicle = (vehId: string, blkPath: string): BlkBlock | undefined => {
+    const baseId = aiBaseId(vehId);
+    if (typeof inspector.isModVehicle !== 'function' || inspector.isModVehicle(baseId) !== true) {
+      return inspector.readStockAcesBlkTree(blkPath);
+    }
+    return resolveAiSourceContext(baseId, inspector, getModSourceReader())?.readOriginTree(blkPath);
+  };
+  for (const vehId of processedIds) {
+    if (!isAiCloneId(vehId)) continue;
+    if (validVehicleIds.size > 0 && !validVehicleIds.has(vehId)) continue;
+    const entry = store.vehicles[vehId];
+    const edit = entry?.infantryGun;
+    if (!edit) continue;
+    const hasGunOps = edit.gunOps.length > 0;
+    const hasBulletOps = edit.bulletOps.length > 0 && typeof edit.bulletBlk === 'string' && edit.bulletBlk.length > 0;
+    if (!hasGunOps && !hasBulletOps) continue;
+    const aiPlan = aiPlanByBase.get(aiBaseId(vehId).toLowerCase());
+    if (!aiPlan || aiPlan.failed || !aiPlan.infantryAiUnitTemplate) {
+      skippedTargets.add('infantry-gun:' + vehId + ':NO_AI_UNIT_TEMPLATE');
+      continue;
+    }
+    const resolved = inspector.resolveInfantryWeapon(vehId);
+    if (!resolved.ok || !resolved.unitTemplate || !resolved.gunTemplate) {
+      skippedTargets.add('infantry-gun:' + vehId + ':' + (resolved.error || 'UNRESOLVED'));
+      continue;
+    }
+    if (resolved.unitTemplate !== edit.unitTemplate || resolved.gunTemplate !== edit.gunTemplate) {
+      skippedTargets.add('infantry-gun:' + vehId + ':OUTDATED');
+      continue;
+    }
+    const manualEcsEdit = entry?.aces.some((patch) => patch.targetBlk.toLowerCase() === resolved.unitBlkPath.toLowerCase()
+      && patch.ops.some((op) => op.name.toLowerCase() === 'ecstemplate'));
+    if (manualEcsEdit) {
+      skippedTargets.add('infantry-gun:' + vehId + ':ECS_TEMPLATE_EDITED');
+      continue;
+    }
+
+    const safeInfantryId = vehId.toLowerCase().replace(/[^a-z0-9_]/g, '_');
+    const stockGunBase = resolved.gunBaseTemplate
+      ?? (resolved.gunTemplate.endsWith('_gun') ? resolved.gunTemplate.slice(0, -'_gun'.length) : '');
+    const privateGunBase = (stockGunBase || resolved.gunTemplate) + '__ai_' + safeInfantryId;
+    const privateGunTemplate = privateGunBase + '_gun';
+    const privateUnitTemplate = aiPlan.infantryAiUnitTemplate;
+    if (!SAFE_TEMPLATE_NAME_RE.test(privateGunBase)
+      || !SAFE_TEMPLATE_NAME_RE.test(privateGunTemplate)
+      || !SAFE_TEMPLATE_NAME_RE.test(privateGunTemplate + '_item')
+      || !SAFE_TEMPLATE_NAME_RE.test(privateUnitTemplate)) {
+      skippedTargets.add('infantry-gun:' + vehId + ':BAD_NAME');
+      continue;
+    }
+
+    const buildAiGunBlock = (useTarget: string): BlkBlock => {
+      const block: BlkBlock = {
+        name: '',
+        params: [{ name: '_use', value: { type: 'string', value: useTarget } }],
+        blocks: [],
+      };
+      for (const op of edit.gunOps) applyGenericOpToBlkTree(block, op);
+      return block;
+    };
+    const gunBlock = buildAiGunBlock(resolved.gunTemplate);
+    const gunBaseBlock = buildAiGunBlock(
+      stockGunBase && inspector.findTemplateFile(stockGunBase) ? stockGunBase : resolved.gunTemplate,
+    );
+
+    if (hasBulletOps) {
+      const stockBullet = edit.bulletBlk!;
+      // AI gun/ammo isolation is unconditional: a shared bullet edit would leak to the player.
+      const bulletTree = readOriginForAiVehicle(vehId, stockBullet);
+      if (!bulletTree) {
+        skippedTargets.add('infantry-bullet:' + vehId + ':' + stockBullet + ':BULLET_NOT_FOUND');
+        if (!hasGunOps) continue;
+      } else {
+        for (const op of edit.bulletOps) applyGenericOpToBlkTree(bulletTree, op);
+        const canonBullet = canonicalizeWeaponBlkPath(stockBullet, weaponLangMap);
+        const relAfterWeapons = canonBullet.toLowerCase().startsWith('gamedata/weapons/')
+          ? canonBullet.slice('gamedata/weapons/'.length)
+          : basename(canonBullet);
+        const privateBulletRel = 'gamedata/weapons/wto_private/' + safeInfantryId + '/' + relAfterWeapons;
+        desiredPrivateRelPaths.add((safeInfantryId + '/' + relAfterWeapons).toLowerCase());
+        plan.writes.set(join(acesRoot, ...privateBulletRel.toLowerCase().split('/')), encodeBlk(bulletTree));
+        const stockBulletLow = stockBullet.toLowerCase();
+        const shellBlock = (): BlkBlock => ({
+          name: 'gun__shells:array',
+          params: resolved.shells.map((shell) => ({
+            name: 'shells',
+            value: { type: 'string', value: shell.toLowerCase() === stockBulletLow ? privateBulletRel : shell },
+          })),
+          blocks: [],
+        });
+        gunBlock.blocks.push(shellBlock());
+        gunBaseBlock.blocks.push(shellBlock());
+      }
+    }
+
+    const stockItemTemplate = resolved.gunTemplate + '_item';
+    const privateItemTemplate = privateGunTemplate + '_item';
+    const stockItem = SAFE_TEMPLATE_NAME_RE.test(privateItemTemplate)
+      ? inspector.findTemplateBlock(stockItemTemplate)
+      : undefined;
+    if (stockItem) {
+      const itemBlock: BlkBlock = {
+        name: '',
+        params: stockItem.block.params.map((param) => ({ name: param.name, value: param.value })),
+        blocks: stockItem.block.blocks.map((child) => ({ name: child.name, params: [...child.params], blocks: [...child.blocks] })),
+      };
+      setParam(itemBlock, 'item__weapTemplate', { type: 'string', value: privateGunTemplate });
+      const selfItem = itemBlock.params.find((param) => param.name === 'item__template'
+        && param.value.type === 'string' && String(param.value.value).trim() === stockItemTemplate);
+      if (selfItem) setParam(itemBlock, 'item__template', { type: 'string', value: privateItemTemplate });
+      pushExtraOp('templates/inf/weapons.blk', {
+        op: 'addBlock',
+        path: [],
+        name: privateItemTemplate,
+        block: blkBlockToBlueprint(itemBlock),
+      });
+      setParam(gunBlock, 'item__template', { type: 'string', value: privateItemTemplate });
+      setParam(gunBaseBlock, 'item__template', { type: 'string', value: privateItemTemplate });
+    } else if (SAFE_TEMPLATE_NAME_RE.test(privateItemTemplate)) {
+      warnings.push(`AI infantry gun "${resolved.gunTemplate}" has no stock "${stockItemTemplate}", so "${privateItemTemplate}" was not generated for ${vehId}`);
+    }
+
+    pushExtraOp('templates/inf/weapons.blk', {
+      op: 'addBlock',
+      path: [],
+      name: privateGunTemplate,
+      block: blkBlockToBlueprint(gunBlock),
+    });
+    pushExtraOp('templates/inf/weapons.blk', {
+      op: 'addBlock',
+      path: [],
+      name: privateGunBase,
+      block: blkBlockToBlueprint(gunBaseBlock),
+    });
+
+    const slotParams: Array<{ name: string; value: { type: 'string'; value: string } }> = [];
+    for (const [slot, stockValue] of Object.entries(resolved.weaponSlots)) {
+      slotParams.push({
+        name: slot,
+        value: { type: 'string', value: slot === 'primary' ? privateGunTemplate : stockValue },
+      });
+    }
+    if (!slotParams.some((param) => param.name === 'primary')) {
+      slotParams.unshift({ name: 'primary', value: { type: 'string', value: privateGunTemplate } });
+    }
+    const aiUnitBlock: BlkBlock = {
+      name: '',
+      params: [
+        { name: '_use', value: { type: 'string', value: resolved.unitTemplate } },
+        { name: 'unit__className', value: { type: 'string', value: 'humans/' + aiPlan.aiIdLow } },
+        { name: 'unit_crew__template', value: { type: 'string', value: privateUnitTemplate } },
+      ],
+      blocks: [{ name: 'human_weap__weapTemplates:object', params: slotParams, blocks: [] }],
+    };
+    pushExtraOp('templates/inf/human_units.blk', {
+      op: 'addBlock',
+      path: [],
+      name: privateUnitTemplate,
+      block: blkBlockToBlueprint(aiUnitBlock),
+    });
+    infantryGunUnits.push(vehId);
+  }
+  // Prepend pre-edit wpcost cloneBlock ops BEFORE player wpcost edits so AI clones inherit the
+  // untouched source/stock wpcost! The launcher applies this patch on the pre-editor base pack,
+  // so a mod vehicle's cloneBlock reads the source mod's original block, never the active one.
   const aiWpcostCloneOps: SerializedBlkOp[] = aiClonedVehicleIds
     .filter((vehId) => {
       // cloneBlock from a missing source block throws in pack-overlay: no block, no clone op.
@@ -2660,7 +3578,7 @@ export function syncClientBlkPatches(
   const finalWpcostOps: SerializedBlkOp[] = [...aiWpcostCloneOps, ...wpcostOps];
   plan.writes.set(wpcostPatchPath, `${JSON.stringify({ ops: finalWpcostOps }, null, 2)}\n`);
 
-  // Write unittags.blk.patch.jsonc for AI stock clones (never touch shop.blk!)
+  // Write unittags.blk.patch.jsonc for AI clones (never touch shop.blk!)
   const aiUnittagsCloneOps: SerializedBlkOp[] = aiClonedVehicleIds
     .filter((vehId) => {
       if (inspector.hasUnittagsBlock(vehId) === true) return true;
@@ -2676,9 +3594,17 @@ export function syncClientBlkPatches(
     }));
   // Info-card statistics derived exactly from a unit BLK field follow the player's edit. AI clones are
   // cloned first, so they copy the stock entry before the player's values are written.
-  const cardShopOps = deriveCardShopOps(store, sortedIds, validVehicleIds, {
-    getUnittagsShopValue: (vehId, name) => (typeof inspector.getUnittagsShopValue === 'function' ? inspector.getUnittagsShopValue(vehId, name) : undefined),
-    resolveUnitBlk: (vehId) => resolvePrimaryStockUnitBlk(vehId, inspector),
+  const cardShopOps = deriveCardShopOps(store, processedIds, validVehicleIds, {
+    getUnittagsShopValue: (vehId, name) => (typeof inspector.getUnittagsShopValue === 'function'
+      ? inspector.getUnittagsShopValue(isAiCloneId(vehId) ? aiBaseId(vehId) : vehId, name)
+      : undefined),
+    resolveUnitBlk: (vehId) => {
+      if (isAiCloneId(vehId)) {
+        return aiPlanByBase.get(aiBaseId(vehId).toLowerCase())?.unitPath
+          ?? findPrimaryUnitBlk(inspector.findVehicleAcesBlks(vehId));
+      }
+      return resolvePrimaryStockUnitBlk(vehId, inspector);
+    },
   });
   const unittagsOps: SerializedBlkOp[] = [...aiUnittagsCloneOps, ...cardShopOps];
   const unittagsPatchPath = join(modDir, 'client', 'packs', 'char.vromfs.bin', 'config', 'unittags.blk.patch.jsonc');
@@ -2704,7 +3630,7 @@ export function syncClientBlkPatches(
   }
 
   // Collect verbatim raw BLK overrides (written as unformatted .blk files; takes precedence over .patch.jsonc for same target)
-  for (const vehId of sortedIds) {
+  for (const vehId of processedIds) {
     if (validVehicleIds.size > 0 && !validVehicleIds.has(vehId)) continue;
     const entry = store.vehicles[vehId];
     if (!entry?.acesRawTexts) continue;
@@ -2712,14 +3638,42 @@ export function syncClientBlkPatches(
       if (typeof rawText !== 'string' || rawText.length === 0) continue;
       const key = rawPath.replaceAll('\\', '/').toLowerCase();
       if (privatelyHandledRawWeapons.has(`${vehId}::${key}`)) continue;
-      if (inspector.hasAcesBlk(key) === false) {
+      const aiPlan = isAiCloneId(vehId) ? aiPlanByBase.get(aiBaseId(vehId).toLowerCase()) : undefined;
+      const targetExists = aiPlan?.files.has(key) === true || inspector.hasAcesBlk(key) !== false;
+      if (!targetExists) {
         skippedTargets.add(key);
         continue;
       }
-      rawBlkTextsByTarget.set(key, rawText);
+      // AI-owned raw text may reference a shared preset/sensor. Rewrite those references to the
+      // AI-owned copies so the AI version never points at a file the player can edit.
+      let effectiveRawText = rawText;
+      if (aiPlan?.files.has(key)) {
+        try {
+          const rawTree = parseBlkText(rawText);
+          let changed = false;
+          visitBlkParams(rawTree, (param) => {
+            if (param.name.toLowerCase() !== 'blk' || param.value.type !== 'string') return;
+            const ref = normalizeBlkRef(param.value.value);
+            let kind: 'preset' | 'sensor' | undefined;
+            if (ref.startsWith('gamedata/flightmodels/weaponpresets/') && ref.endsWith('.blk')) kind = 'preset';
+            else if (ref.startsWith('gamedata/sensors/') && ref.endsWith('.blk')) kind = 'sensor';
+            if (!kind) return;
+            const mapped = kind === 'preset' ? aiPlan.presetMap.get(ref) : aiPlan.sensorMap.get(ref);
+            if (mapped && mapped !== ref) {
+              param.value = { type: 'string', value: mapped };
+              changed = true;
+            }
+          });
+          if (changed) effectiveRawText = formatBlkText(rawTree);
+        } catch {
+          // Invalid raw text is rejected at save time; fall back to the stored text.
+        }
+      }
+      rawBlkTextsByTarget.set(key, effectiveRawText);
     }
   }
   // Merge global aces.vromfs.bin overrides (rawText verbatim + structured ops overlay)
+  currentOpOwnerVehicle = undefined;
   for (const gEntry of Object.values(store.globals ?? {})) {
     if (gEntry.pack !== 'aces.vromfs.bin') continue;
     const key = gEntry.path.toLowerCase();
@@ -2743,13 +3697,20 @@ export function syncClientBlkPatches(
   const desiredRelPaths = new Set<string>();
   const patchTargets = new Set<string>([...genericOpsByTarget.keys(), ...extraOpsByTarget.keys()]);
   for (const targetBlk of patchTargets) {
+    const targetKey = targetBlk.toLowerCase();
+    const aiTargetPlan = aiPlanByPath.get(targetKey);
+    const ownerVehicle = genericOpsOwnerByTarget.get(targetKey);
     // Guard against missing target BLKs in aces.vromfs.bin so launcher pack build never throws
-    if (inspector.hasAcesBlk(targetBlk) === false) {
+    if (aiTargetPlan === undefined && inspector.hasAcesBlk(targetBlk) === false) {
       skippedTargets.add(targetBlk);
       continue;
     }
-    const rawOverrideText = rawBlkTextsByTarget.get(targetBlk.toLowerCase());
-    let baseTree = inspector.readStockAcesBlkTree(targetBlk);
+    const rawOverrideText = rawBlkTextsByTarget.get(targetKey);
+    let baseTree = aiTargetPlan
+      ? cloneBlock(aiTargetPlan.files.get(targetKey)!.tree)
+      : ownerVehicle
+        ? readVehicleBaselineAcesTree(ownerVehicle, targetBlk)
+        : inspector.readStockAcesBlkTree(targetBlk);
     if (rawOverrideText) {
       try {
         baseTree = parseBlkText(rawOverrideText);
@@ -2783,7 +3744,7 @@ export function syncClientBlkPatches(
       plan.deletes.add(join(privateWeaponsRoot, ...relPath.split('/')));
     }
   }
-  // Clean up orphan AI stock clone & raw-edited .blk files outside wto_private/
+  // Clean up orphan AI clone & raw-edited .blk files outside wto_private/
   const allAcesBlks = collectFilesWithSuffixRecursive(acesRoot, '.blk');
   for (const relPath of allAcesBlks) {
     const low = relPath.toLowerCase();
@@ -3331,32 +4292,396 @@ export default {
     let economyVehicles: Record<string, VehicleEconomyView> | undefined;
     let indexedList: IndexedVehicle[] = [];
     const indexedById = new Map<string, IndexedVehicle>();
+    const aiVehicleMetaById = new Map<string, AiVehicleMeta>();
     let countries: string[] = [];
     let unitClasses: string[] = [];
     let maxRank = 9;
     let lastPatchStats: PatchSyncStats = { wpcostOps: 0, acesFiles: 0, privateWeapons: 0, aiClones: 0 };
     const hookState = createHookRuntimeState();
-    // Record AI stock clones that already existed on disk at startup (i.e. already packed by launcher)
-    // and which vehicles had aces edits packed into the running client so reverting/switching profiles
-    // mid-session never exposes already-packed modified client BLKs to AI before restart.
+    // Record AI clones that already existed on disk at startup (i.e. already packed by launcher)
+    // and which base vehicles need a clone (player or AI-version edits). A mid-session profile switch
+    // or edit must never expose a half-applied version to AI before the next restart.
     const bootReadyAiClones = scanBootReadyAiClones(ctx.modDir);
-    const bootModifiedAcesIds = new Set<string>();
+    const bootEditableAiBaseIds = new Set<string>();
     for (const [vehId, ov] of Object.entries(store.vehicles)) {
-      const hasAcesEdits = ov.aces.length > 0
-        || (ov.acesRawTexts !== undefined && Object.keys(ov.acesRawTexts).length > 0)
-        || (ov.infantryGun !== undefined && (ov.infantryGun.gunOps.length > 0 || ov.infantryGun.bulletOps.length > 0));
-      if (hasAcesEdits && bootReadyAiClones.has(vehId.toLowerCase())) {
-        bootModifiedAcesIds.add(vehId);
-      }
+      if (!hasAnyVehicleOverride(ov)) continue;
+      const baseId = isAiCloneId(vehId) ? aiBaseId(vehId) : vehId;
+      if (bootReadyAiClones.has(baseId.toLowerCase())) bootEditableAiBaseIds.add(baseId);
     }
     let gameParamDefaults: Record<string, number> | undefined;
     let combinedLangCache: CombinedLangData | undefined;
+    let aiCloneNameCache: CombinedLangData | undefined;
 
     const getCombinedLang = (): CombinedLangData => {
       if (!combinedLangCache) combinedLangCache = loadLocalizationFromLang(ctx.gameFolder);
       return combinedLangCache;
     };
+    const getAiCloneNames = (): UnitNameIndex => {
+      if (!aiCloneNameCache) {
+        aiCloneNameCache = loadLocalizationFromLang(ctx.gameFolder, { includeActiveUnitNames: true });
+      }
+      return aiCloneNameCache;
+    };
     const getWeaponLangMap = (): Map<string, WeaponLangEntry> => getCombinedLang().weapons;
+
+    // ---- Editable AI versions: lazily built baselines + inspector bridge ---------------------
+    let aiModSourceReader: ModSourceReader | undefined;
+    const getAiModSourceReader = (): ModSourceReader => {
+      aiModSourceReader ??= new ModSourceReader(ctx.gameFolder, ctx.modDir);
+      return aiModSourceReader;
+    };
+    const baseIdByLower = new Map<string, string>();
+    const aiCorePlans = new Map<string, AiClonePlan>();
+    const aiReadPlans = new Map<string, AiClonePlan>();
+    const aiSourceContexts = new Map<string, AiSourceContext | undefined>();
+    const invalidateAiPlans = (): void => {
+      aiCorePlans.clear();
+      aiReadPlans.clear();
+      aiSourceContexts.clear();
+      inspector.invalidateAiCaches();
+    };
+    const getAiSourceContext = (baseId: string): AiSourceContext | undefined => {
+      const key = baseId.toLowerCase();
+      if (aiSourceContexts.has(key)) return aiSourceContexts.get(key);
+      const baseExact = baseIdByLower.get(key) ?? baseId;
+      const context = resolveAiSourceContext(baseExact, inspector, getAiModSourceReader());
+      aiSourceContexts.set(key, context);
+      return context;
+    };
+    const makeFailedAiPlan = (baseId: string, isModVehicle: boolean): AiClonePlan => {
+      const aiId = toAiCloneId(baseId);
+      return {
+        baseId, aiId, aiIdLow: aiId.toLowerCase(), isModVehicle, sourceUnitBlk: '', unitPath: '',
+        files: new Map(), presetMap: new Map(), sensorMap: new Map(), failed: true,
+        warnings: [`AI version ${baseId}: no unit BLK was found`],
+      };
+    };
+    const getAiCorePlan = (baseId: string): AiClonePlan => {
+      const baseExact = baseIdByLower.get(baseId.toLowerCase()) ?? baseId;
+      const key = baseExact.toLowerCase();
+      const cached = aiCorePlans.get(key);
+      if (cached) return cached;
+      const baseItem = indexedById.get(baseExact);
+      const isMod = baseItem?.isModVehicle === true;
+      const context = getAiSourceContext(baseExact);
+      let plan: AiClonePlan;
+      if (!context) {
+        plan = makeFailedAiPlan(baseExact, isMod);
+      } else {
+        plan = buildAiClonePlan(
+          baseExact,
+          context.sourceUnitBlk,
+          toAiCloneId(baseExact),
+          context.isModVehicle,
+          context.readOriginTree,
+          { full: true, hasTemplate: (name) => inspector.findTemplateFile(name) !== undefined },
+        );
+        const aiEntry = store.vehicles[toAiCloneId(baseExact)];
+        if (aiEntry) extendAiPlanWithRefs(plan, aiEntry, context.readOriginTree);
+      }
+      aiCorePlans.set(key, plan);
+      aiReadPlans.set(plan.aiId.toLowerCase(), plan);
+      return plan;
+    };
+    const getAiPlanForId = (aiId: string): AiClonePlan | undefined => {
+      const item = indexedById.get(aiId);
+      if (!item?.isAiVersion) return undefined;
+      return getAiCorePlan(item.aiOf ?? aiBaseId(aiId));
+    };
+    /**
+     * Resolve an AI-owned path back to its AI version id. Unit/FM clones carry the id as the file
+     * stem; preset/sensor copies are `<aiId>_<basename>` / `<aiId>_<n>_<basename>` under `wto_ai/`.
+     */
+    const deriveAiIdFromOwnedPath = (blkPath: string): string | undefined => {
+      const low = blkPath.trim().replaceAll('\\', '/').replace(/^\/+/, '').toLowerCase();
+      const base = low.slice(low.lastIndexOf('/') + 1);
+      if (!base.endsWith('.blk')) return undefined;
+      const stem = base.slice(0, -'.blk'.length);
+      if ((low.startsWith('gamedata/units/') || low.startsWith('gamedata/flightmodels/'))
+        && !low.includes('/weapons/') && !low.includes('/sensors/') && !low.includes('/weaponpresets/')) {
+        if (!stem.endsWith(AI_CLONE_SUFFIX)) return undefined;
+        const candidate = stem.slice(0, -AI_CLONE_SUFFIX.length);
+        const baseExact = baseIdByLower.get(candidate.toLowerCase());
+        return baseExact ? toAiCloneId(baseExact) : undefined;
+      }
+      if (low.startsWith('gamedata/flightmodels/weaponpresets/wto_ai/') || low.startsWith('gamedata/sensors/wto_ai/')) {
+        let idx = stem.indexOf(AI_CLONE_SUFFIX);
+        while (idx >= 0) {
+          const baseExact = baseIdByLower.get(stem.slice(0, idx).toLowerCase());
+          if (baseExact) return toAiCloneId(baseExact);
+          idx = stem.indexOf(AI_CLONE_SUFFIX, idx + 1);
+        }
+      }
+      return undefined;
+    };
+    const readAiBaselineTree = (blkPath: string): BlkBlock | undefined => {
+      const aiId = deriveAiIdFromOwnedPath(blkPath);
+      if (!aiId) return undefined;
+      const plan = getAiPlanForId(aiId);
+      const file = plan?.files.get(blkPath.trim().replaceAll('\\', '/').replace(/^\/+/, '').toLowerCase());
+      return file ? cloneBlock(file.tree) : undefined;
+    };
+    const readAiBaselineVehicleTree = (aiId: string, blkPath: string): BlkBlock | undefined => {
+      const plan = getAiPlanForId(aiId);
+      if (!plan) return undefined;
+      const low = blkPath.trim().replaceAll('\\', '/').replace(/^\/+/, '').toLowerCase();
+      const owned = plan.files.get(low);
+      if (owned) return cloneBlock(owned.tree);
+      const context = getAiSourceContext(plan.baseId);
+      if (!context) return undefined;
+      const tree = context.readOriginTree(low);
+      return tree ? cloneBlock(tree) : undefined;
+    };
+    const readAiBaselineRawText = (blkPath: string): { readonly text: string; readonly isOriginalText: boolean } | undefined => {
+      const aiId = deriveAiIdFromOwnedPath(blkPath);
+      if (!aiId) return undefined;
+      const plan = getAiPlanForId(aiId);
+      const file = plan?.files.get(blkPath.trim().replaceAll('\\', '/').replace(/^\/+/, '').toLowerCase());
+      return file ? { text: formatBlkText(file.tree), isOriginalText: false } : undefined;
+    };
+    const readAiBaselineVehicleRawText = (aiId: string, blkPath: string): { readonly text: string; readonly isOriginalText: boolean } | undefined => {
+      const plan = getAiPlanForId(aiId);
+      if (!plan) return undefined;
+      const low = blkPath.trim().replaceAll('\\', '/').replace(/^\/+/, '').toLowerCase();
+      if (plan.files.has(low)) {
+        const file = plan.files.get(low)!;
+        return { text: formatBlkText(file.tree), isOriginalText: false };
+      }
+      const context = getAiSourceContext(plan.baseId);
+      if (!context) return undefined;
+      if (context.isModVehicle) {
+        const modRaw = getAiModSourceReader().readRawTextForUnit(context.sourceUnitBlk, low);
+        if (modRaw) return { text: modRaw.text, isOriginalText: modRaw.isOriginalText };
+      }
+      const stockRaw = inspector.readStockAcesBlkRawText(low);
+      return stockRaw.ok && stockRaw.source === 'stock'
+        ? { text: stockRaw.text, isOriginalText: stockRaw.isOriginalText }
+        : undefined;
+    };
+    const readAiBaselineWpcostBlock = (aiId: string): BlkBlock | undefined => {
+      const plan = getAiPlanForId(aiId);
+      const baseExact = plan?.baseId ?? aiBaseId(aiId);
+      const baseItem = indexedById.get(baseExact);
+      if (!baseItem || baseItem.isAiVersion) return undefined;
+      const block = inspector.readStockWpcostVehicleBlock(baseExact);
+      if (!block) return undefined;
+      if (baseItem.isModVehicle) {
+        // The active char pack may already contain the player's numeric wpcost edits for a mod
+        // vehicle. Restore the first-seen baseline values for every field the player overrode.
+        const savedBase = store.baselines[baseExact];
+        const playerEntry = store.vehicles[baseExact];
+        if (savedBase && playerEntry) {
+          const overridden = new Set<string>([
+            ...Object.keys(playerEntry.wpcost),
+            ...Object.keys(extractWpcostFieldsFromRawText(playerEntry.wpcostRawText)),
+            ...Object.keys(extractWpcostFieldsFromRawOps(playerEntry.wpcostRaw)),
+          ]);
+          for (const name of overridden) {
+            const spec = WPCOST_FIELD_MAP.get(name);
+            const value = savedBase[name];
+            if (!spec || value === undefined) continue;
+            const param = block.params.find((p) => p.name === name);
+            if (param) param.value = { type: spec.blkType, value };
+          }
+        }
+      }
+      return block;
+    };
+    const listAiVehicleBlks = (aiVehicleId: string): string[] => {
+      const plan = getAiPlanForId(aiVehicleId);
+      if (!plan || plan.failed) return [];
+      const out: string[] = [];
+      const seen = new Set<string>();
+      const add = (blkPath: string): void => {
+        const low = normalizeBlkRef(blkPath);
+        if (!low || seen.has(low)) return;
+        seen.add(low);
+        out.push(blkPath);
+      };
+      add(plan.unitPath);
+      if (plan.fmPath) add(plan.fmPath);
+
+      const weaponPaths = new Set<string>();
+      const collectWeapons = (tree: BlkBlock): void => {
+        visitBlkParams(tree, (param) => {
+          if (param.name.toLowerCase() !== 'blk' || param.value.type !== 'string') return;
+          const ref = normalizeBlkRef(param.value.value);
+          if (ref.startsWith('gamedata/weapons/') && ref.endsWith('.blk') && !ref.endsWith('/dummy_weapon.blk')) {
+            weaponPaths.add(ref);
+          }
+        });
+      };
+      for (const file of plan.files.values()) {
+        if (file.kind === 'unit' || file.kind === 'preset') collectWeapons(file.tree);
+      }
+      const entry = store.vehicles[aiVehicleId];
+      if (entry) {
+        for (const patch of entry.aces) {
+          for (const op of patch.ops) {
+            if (op.name.toLowerCase() !== 'blk' || op.type !== 'string' || typeof op.value !== 'string') continue;
+            const ref = normalizeBlkRef(op.value);
+            if (ref.startsWith('gamedata/weapons/') && ref.endsWith('.blk') && !ref.endsWith('/dummy_weapon.blk')) weaponPaths.add(ref);
+          }
+        }
+        for (const [rawPath, rawText] of Object.entries(entry.acesRawTexts ?? {})) {
+          if (!plan.files.has(normalizeBlkRef(rawPath)) || typeof rawText !== 'string') continue;
+          try {
+            collectWeapons(parseBlkText(rawText));
+          } catch {
+            // Invalid raw text is rejected when saved.
+          }
+        }
+      }
+      // Containers can hold the real gun/missile BLK one level further down.
+      const queue = [...weaponPaths];
+      while (queue.length > 0) {
+        const current = queue.shift()!;
+        if (!current.includes('/containers/')) continue;
+        const tree = readAiBaselineVehicleTree(aiVehicleId, current);
+        if (!tree) continue;
+        visitBlkParams(tree, (param) => {
+          if (param.name.toLowerCase() !== 'blk' || param.value.type !== 'string') return;
+          const ref = normalizeBlkRef(param.value.value);
+          if (ref.startsWith('gamedata/weapons/') && ref.endsWith('.blk') && !ref.endsWith('/dummy_weapon.blk') && !weaponPaths.has(ref)) {
+            weaponPaths.add(ref);
+            queue.push(ref);
+          }
+        });
+      }
+      const weaponRank = (p: string): number => {
+        if (p.includes('/rocketguns/')) return 20;
+        if (p.includes('/bombguns/')) return 30;
+        if (p.includes('/containers/') || p.includes('/equipment/')) return 40;
+        return 10;
+      };
+      for (const w of [...weaponPaths].sort((a, b) => weaponRank(a) - weaponRank(b) || a.localeCompare(b, undefined, { numeric: true }))) add(w);
+      const presets = [...plan.files.values()].filter((f) => f.kind === 'preset').map((f) => f.path)
+        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+      const sensors = [...plan.files.values()].filter((f) => f.kind === 'sensor').map((f) => f.path)
+        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+      for (const p of presets) add(p);
+      for (const s of sensors) add(s);
+      // Keep saved AI-owned targets visible even when the baseline scan could not reach them.
+      if (entry) {
+        for (const patch of entry.aces) {
+          const low = normalizeBlkRef(patch.targetBlk);
+          const file = plan.files.get(low);
+          if (file) add(file.path);
+        }
+        for (const rawPath of Object.keys(entry.acesRawTexts ?? {})) {
+          const low = normalizeBlkRef(rawPath);
+          const file = plan.files.get(low);
+          if (file) add(file.path);
+        }
+      }
+      return out;
+    };
+    const aiResolver: VehicleAiResolver = {
+      isAiVehicle: (vehicleId) => indexedById.get(vehicleId)?.isAiVersion === true,
+      baseVehicleId: (aiVehicleId) => indexedById.get(aiVehicleId)?.aiOf ?? aiBaseId(aiVehicleId),
+      listVehicleBlks: (aiVehicleId) => listAiVehicleBlks(aiVehicleId),
+      isOwnedPath: (blkPath) => deriveAiIdFromOwnedPath(blkPath) !== undefined,
+      hasPath: (blkPath) => {
+        const aiId = deriveAiIdFromOwnedPath(blkPath);
+        if (!aiId) return false;
+        const plan = getAiPlanForId(aiId);
+        return plan?.files.has(blkPath.trim().replaceAll('\\', '/').replace(/^\/+/, '').toLowerCase()) === true;
+      },
+      readBaselineTree: readAiBaselineTree,
+      readBaselineVehicleTree: readAiBaselineVehicleTree,
+      readBaselineRawText: readAiBaselineRawText,
+      readBaselineVehicleRawText: readAiBaselineVehicleRawText,
+      unitBlkPath: (aiVehicleId) => getAiPlanForId(aiVehicleId)?.unitPath || undefined,
+      readBaselineWpcostBlock: readAiBaselineWpcostBlock,
+      readBaselineWpcostText: (aiVehicleId) => {
+        const block = readAiBaselineWpcostBlock(aiVehicleId);
+        return block ? { text: formatBlkText(block), isOriginalText: false } : undefined;
+      },
+      hasWpcost: (aiVehicleId) => {
+        const baseExact = indexedById.get(aiVehicleId)?.aiOf ?? aiBaseId(aiVehicleId);
+        return inspector.hasWpcostBlock(baseExact);
+      },
+      hasUnittags: (aiVehicleId) => {
+        const baseExact = indexedById.get(aiVehicleId)?.aiOf ?? aiBaseId(aiVehicleId);
+        return inspector.hasUnittagsBlock(baseExact);
+      },
+      getUnittagsShopValue: (aiVehicleId, name) => {
+        const baseExact = indexedById.get(aiVehicleId)?.aiOf ?? aiBaseId(aiVehicleId);
+        return inspector.getUnittagsShopValue(baseExact, name);
+      },
+    };
+    inspector.setAiResolver(aiResolver);
+    // Player-facing mod vehicles get their baseline from the enabled source mods' untouched
+    // client packs. Never use the materialized active pack here: after a game restart it already
+    // contains this editor's own previous patches, which would make edited values look like the
+    // new "original" and break per-field revert.
+    inspector.setOriginResolver({
+      isModVehicle: (vehicleId) => inspector.isModVehicle(aiBaseId(vehicleId)) === true,
+      readTree: (vehicleId, blkPath) => getAiSourceContext(aiBaseId(vehicleId))?.readOriginTree(blkPath),
+      readRawText: (vehicleId, blkPath) => {
+        const baseId = aiBaseId(vehicleId);
+        const context = getAiSourceContext(baseId);
+        if (!context) return undefined;
+        const low = normalizeBlkRef(blkPath);
+        const modRaw = getAiModSourceReader().readRawTextForUnit(context.sourceUnitBlk, low);
+        if (modRaw) return { text: modRaw.text, isOriginalText: modRaw.isOriginalText };
+        // Only a real stock file is an acceptable fallback. readStockAcesBlkRawText can fall back
+        // to the active pack for paths absent from stock, and that is exactly what must not leak in.
+        const stockRaw = inspector.readStockAcesBlkRawText(low);
+        return stockRaw.ok && stockRaw.source === 'stock'
+          ? { text: stockRaw.text, isOriginalText: stockRaw.isOriginalText }
+          : undefined;
+      },
+      readWpcostBlock: (vehicleId) => {
+        const baseId = aiBaseId(vehicleId);
+        const context = getAiSourceContext(baseId);
+        if (!context) return undefined;
+        return getAiModSourceReader().readWpcostBlock(context.sourceUnitBlk, baseId)?.tree;
+      },
+    });
+    /**
+     * Version ownership guard for aces/raw targets. An AI record may only touch AI-owned copies or
+     * shared weapon BLKs (which the private-weapon machinery always clones for AI versions); a player
+     * record may never target an AI-owned path. This is what keeps the two versions independent even
+     * for imported or hand-crafted payloads.
+     */
+    const isAllowedAcesTargetForVehicle = (vehicleId: string, targetBlk: string): boolean => {
+      const item = indexedById.get(vehicleId);
+      if (!item) return false;
+      const low = normalizeBlkRef(targetBlk);
+      const aiOwned = deriveAiIdFromOwnedPath(low) !== undefined;
+      if (item.isAiVersion) {
+        if (low.startsWith('gamedata/weapons/')) return inspector.hasAcesBlk(low) !== false;
+        if (!aiOwned) return false;
+        return getAiPlanForId(vehicleId)?.files.has(low) === true;
+      }
+      if (aiOwned) return false;
+      return inspector.hasAcesBlk(low) !== false;
+    };
+    const currentAiPoolSettings = (): AiPoolSettings => store.settings.aiPool ?? createDefaultAiPoolSettings();
+    const aiPoolAllowedForVehicle = (item: IndexedVehicle): boolean => {
+      const meta = aiVehicleMetaById.get(item.isAiVersion ? (item.aiOf ?? '') : item.id);
+      if (!meta) return true;
+      const settings = currentAiPoolSettings();
+      const rule = settings.rules[meta.name];
+      if (rule?.enabled === false) return false;
+      if (rule?.enabled === true) return true;
+      return meta.categories.some((category) => settings.categories[category]?.enabled === true);
+    };
+    const aiPoolWeightForVehicle = (item: IndexedVehicle): number => {
+      const meta = aiVehicleMetaById.get(item.isAiVersion ? (item.aiOf ?? '') : item.id);
+      if (!meta) return 1;
+      const settings = currentAiPoolSettings();
+      const rule = settings.rules[meta.name];
+      const enabledCategories = meta.categories.filter((entry) => settings.categories[entry]?.enabled === true);
+      const category = enabledCategories.length > 0
+        ? enabledCategories.reduce((best, entry) => (
+          (settings.categories[entry]?.weight ?? 1) > (settings.categories[best]?.weight ?? 1) ? entry : best
+        ))
+        : meta.categories[0];
+      const categoryWeight = category ? (settings.categories[category]?.weight ?? 1) : 1;
+      return Math.min(100, Math.max(0.01, Math.round(categoryWeight * (rule?.weight ?? 1) * 1000) / 1000));
+    };
 
     const rebuildCatalogIndex = (
       rawVehicles: readonly CatalogueVehicleView[],
@@ -3364,9 +4689,11 @@ export default {
       rawNames: Readonly<Record<string, LocalizedName>>,
       repairRules?: RepairRulesView,
     ): void => {
+      invalidateAiPlans();
       economyVehicles = rawEconomy.vehicles;
       indexedById.clear();
       indexedList = [];
+      aiVehicleMetaById.clear();
       const countrySet = new Set<string>();
       const classSet = new Set<string>();
 
@@ -3374,6 +4701,10 @@ export default {
 
       for (const veh of rawVehicles) {
         if (!veh || typeof veh.name !== 'string' || !veh.name) continue;
+        // Do not let a materialized AI-clone wpcost block (or a "show all vehicles" mod that adds
+        // every wpcost block to the catalogue) shadow the editable AI version. AI ids are always
+        // represented by the virtual `<base>__wto_ai` entries built below from the base vehicle.
+        if (isAiCloneId(veh.name)) continue;
         const localized = rawNames[veh.name];
         const langEntry = langMap.get(veh.name);
         const nameEn = cleanLocalizedName(localized?.en) || langEntry?.shopEn || veh.name;
@@ -3382,6 +4713,15 @@ export default {
         const econ = economyVehicles?.[veh.name];
         const rep = repairRules?.vehicle(veh.name);
         const currentValues = extractCurrentValues(veh, econ, rep);
+        const isModVehicle = typeof inspector.isModVehicle === 'function' && inspector.isModVehicle(veh.name) === true;
+        const aiMeta = buildAiVehicleMeta(veh);
+        aiVehicleMetaById.set(veh.name, aiMeta);
+        // Mod vehicles have no stock-pack authoring baseline. Snapshot their first-seen
+        // wpcost values before any editor override is saved, so later restarts and
+        // "restore" actions do not treat the already-patched active pack as the baseline.
+        if (isModVehicle && !store.baselines[veh.name] && !store.vehicles[veh.name]) {
+          store.baselines[veh.name] = { ...currentValues };
+        }
 
         const searchParts = new Set<string>([veh.name, nameEn, nameZh]);
         if (langEntry) {
@@ -3403,6 +4743,14 @@ export default {
           premiumPack: veh.premiumPack,
           gift: veh.gift,
           event: veh.event,
+          isModVehicle,
+          aiCategories: aiMeta.categories,
+          aiCategory: aiMeta.category,
+          aiBotClass: aiMeta.botClass,
+          goldenEagles: veh.goldenEagles,
+          ...(veh.researchType !== undefined ? { researchType: veh.researchType } : {}),
+          onlyShownWhenOwned: aiMeta.onlyShownWhenOwned,
+          partsCount: aiMeta.partsCount,
           ...(veh.requires ? { requires: veh.requires } : {}),
           catalogueRef: veh,
           currentValues,
@@ -3413,19 +4761,84 @@ export default {
         if (item.unitClass) classSet.add(item.unitClass);
       }
 
-      indexedList.sort((a, b) => a.country.localeCompare(b.country) || a.currentValues.rank - b.currentValues.rank || a.nameEn.localeCompare(b.nameEn));
+      // Editable AI versions: one virtual entry per base vehicle. They share the stock/source
+      // baseline with the player version but carry their own overrides under `<id>__wto_ai`, so both
+      // versions can be edited independently through every existing editor page.
+      const baseItems = [...indexedList];
+      baseIdByLower.clear();
+      for (const base of baseItems) {
+        if (!base.isAiVersion && !isAiCloneId(base.id)) baseIdByLower.set(base.id.toLowerCase(), base.id);
+      }
+      for (const base of baseItems) {
+        if (base.isAiVersion || isAiCloneId(base.id)) continue;
+        const aiId = toAiCloneId(base.id);
+        if (indexedById.has(aiId)) continue;
+        const aiCatalogue = { ...base.catalogueRef };
+        const aiItem: IndexedVehicle = {
+          id: aiId,
+          nameEn: base.nameEn,
+          nameZh: base.nameZh,
+          searchText: `${base.searchText} ${aiId.toLowerCase()} ai`,
+          searchCompact: `${base.searchCompact}|${compactSearchKey(aiId)}|ai`,
+          country: base.country,
+          unitClass: base.unitClass,
+          inTechTree: base.inTechTree,
+          premiumPack: base.premiumPack,
+          gift: base.gift,
+          event: base.event,
+          isModVehicle: base.isModVehicle === true,
+          isAiVersion: true,
+          aiOf: base.id,
+          ...(base.aiCategories ? { aiCategories: base.aiCategories } : {}),
+          ...(base.aiCategory ? { aiCategory: base.aiCategory } : {}),
+          ...(base.aiBotClass !== undefined ? { aiBotClass: base.aiBotClass } : {}),
+          ...(base.goldenEagles !== undefined ? { goldenEagles: base.goldenEagles } : {}),
+          ...(base.researchType !== undefined ? { researchType: base.researchType } : {}),
+          ...(base.onlyShownWhenOwned !== undefined ? { onlyShownWhenOwned: base.onlyShownWhenOwned } : {}),
+          ...(base.partsCount !== undefined ? { partsCount: base.partsCount } : {}),
+          ...(base.requires ? { requires: base.requires } : {}),
+          catalogueRef: aiCatalogue,
+          currentValues: { ...base.currentValues },
+        };
+        const aiEffective = getEffectiveValues(aiItem);
+        applyOverridesToCatalogueEntry(aiItem.catalogueRef, aiEffective);
+        aiItem.currentValues = { ...base.currentValues, ...aiEffective };
+        indexedById.set(aiId, aiItem);
+        indexedList.push(aiItem);
+      }
+
+      indexedList.sort((a, b) => a.country.localeCompare(b.country)
+        || a.currentValues.rank - b.currentValues.rank
+        || a.nameEn.localeCompare(b.nameEn)
+        || Number(Boolean(a.isAiVersion)) - Number(Boolean(b.isAiVersion)));
       countries = [...countrySet].sort();
       unitClasses = [...classSet].sort();
       let detectedMaxRank = 9;
       for (const item of indexedList) {
+        if (item.isAiVersion) continue;
         if (item.currentValues.rank > detectedMaxRank) detectedMaxRank = item.currentValues.rank;
       }
       maxRank = detectedMaxRank;
     };
 
     const getBaselineValues = (item: IndexedVehicle): Record<string, number> => {
-      const stockWpcost = inspector.readStockWpcostSummary(item.id, WPCOST_FIELD_NAME_SET);
+      if (item.isAiVersion && item.aiOf) {
+        const base = indexedById.get(item.aiOf);
+        if (base) return { ...getBaselineValues(base) };
+      }
       const savedBase = store.baselines[item.id];
+      if (item.isModVehicle) {
+        // The active pack eventually contains this editor's own previous patches. Prefer the
+        // untouched source-mod wpcost block; keep the saved first-seen snapshot as a fallback for
+        // installs whose source pack is temporarily unavailable.
+        const originWpcost = inspector.readStockWpcostSummary(item.id, WPCOST_FIELD_NAME_SET);
+        return {
+          ...item.currentValues,
+          ...(savedBase ?? {}),
+          ...(originWpcost ?? {}),
+        };
+      }
+      const stockWpcost = inspector.readStockWpcostSummary(item.id, WPCOST_FIELD_NAME_SET);
       if (stockWpcost) {
         return { ...item.currentValues, ...(savedBase ?? {}), ...stockWpcost };
       }
@@ -3442,7 +4855,8 @@ export default {
     };
 
     const syncAndReport = (): PatchSyncStats => {
-      const stats = syncClientBlkPatches(ctx.modDir, store, new Set(indexedById.keys()), inspector, getWeaponLangMap(), getCombinedLang());
+      invalidateAiPlans();
+      const stats = syncClientBlkPatches(ctx.modDir, store, new Set(indexedById.keys()), inspector, getWeaponLangMap(), getAiCloneNames());
       lastPatchStats = stats;
       for (const warning of stats.warnings ?? []) ctx.logger.warn(`[vehicle-editor] ${warning}`);
       return stats;
@@ -3478,6 +4892,7 @@ export default {
       const rawNames = (datasets.unitNames ?? {}) as Readonly<Record<string, LocalizedName>>;
 
       for (const veh of rawVehicles) {
+        if (isAiCloneId(veh.name)) continue;
         const entry = store.vehicles[veh.name];
         if (!entry) continue;
         const merged = {
@@ -3501,7 +4916,7 @@ export default {
     const handleCataloguesReady = (catalogues: { readonly repair: unknown; readonly battleMatchmaker?: unknown }): void => {
       if (isRepairRules(catalogues.repair)) {
         for (const item of indexedList) {
-          const rep = catalogues.repair.vehicle(item.id);
+          const rep = catalogues.repair.vehicle(item.isAiVersion && item.aiOf ? item.aiOf : item.id);
           if (!rep) continue;
           item.currentValues.repairCostArcade = rep.cost.Arcade;
           item.currentValues.repairCostHistorical = rep.cost.Historical;
@@ -3522,17 +4937,36 @@ export default {
               minMrank?: number;
               maxMrank?: number;
               useTankBots?: boolean;
+              useShipBots?: boolean;
+              isPve?: boolean;
+              countriesAllies?: readonly string[];
+              countriesAxis?: readonly string[];
               customBots?: CustomBotsPoolView;
             };
           } | undefined;
           if (
-            store.settings.excludeModifiedFromAi !== false
-            && outcome?.ok
+            outcome?.ok
             && outcome.launch?.customBots
           ) {
             let nextPool: CustomBotsPoolView = outcome.launch.customBots;
             let changed = false;
 
+            // Step 0 (AI vehicle selection): apply the player's category switches, per-vehicle
+            // switches and relative weights. This runs before the BR/clone steps so added vehicles
+            // still receive the same isolation and clone redirect as stock-pool entries.
+            const aiPoolResult = customizeAiBotPool(
+              nextPool,
+              outcome.launch,
+              aiVehicleMetaById,
+              store.settings.aiPool ?? createDefaultAiPoolSettings(),
+            );
+            if (aiPoolResult.added > 0 || aiPoolResult.removed > 0 || aiPoolResult.reweighted > 0) {
+              nextPool = aiPoolResult.pool;
+              changed = true;
+              ctx.logger.info(`AI pool customization: +${aiPoolResult.added} added, -${aiPoolResult.removed} removed, ${aiPoolResult.reweighted} reweighted`);
+            }
+
+            if (store.settings.excludeModifiedFromAi !== false) {
             // Step A (BR isolation): exclude vehicles pulled into this match's BR window ONLY because the player changed their BR
             const minM = outcome.launch.minMrank;
             const maxM = outcome.launch.maxMrank;
@@ -3541,6 +4975,9 @@ export default {
               const isTankMode = Boolean(outcome.launch.useTankBots);
               const brOutOfWindowIds = new Set<string>();
               for (const [vehId, ov] of Object.entries(store.vehicles)) {
+                // AI versions have their own wpcost/BR; their edits belong to the bot version, not
+                // to the player's BR change that this filter is compensating for.
+                if (isAiCloneId(vehId)) continue;
                 const wp = {
                   ...(ov.wpcostRawText ? extractWpcostFieldsFromRawText(ov.wpcostRawText) : {}),
                   ...ov.wpcost,
@@ -3582,22 +5019,41 @@ export default {
               }
             }
 
-            // Step B (Physics/weapon isolation): redirect aces-modified vehicles (table, raw BLK, or
-            // packed at boot before a mid-session reset/profile switch) to stock __wto_ai clones
-            const activeReadyClones = new Set<string>(bootModifiedAcesIds);
-            for (const [vehId, ov] of Object.entries(store.vehicles)) {
-              const hasAcesEdits = ov.aces.length > 0
-                || (ov.acesRawTexts !== undefined && Object.keys(ov.acesRawTexts).length > 0)
-                || (ov.infantryGun !== undefined && (ov.infantryGun.gunOps.length > 0 || ov.infantryGun.bulletOps.length > 0));
-              if (hasAcesEdits && bootReadyAiClones.has(vehId.toLowerCase())) activeReadyClones.add(vehId);
+            // Step B (version isolation): redirect every vehicle with player or AI-version edits to
+            // its __wto_ai clone. The bot therefore never inherits the player's aces/wpcost edits,
+            // and AI-version edits (armor, performance, weapons, economy) are applied to the clone.
+            // A mod vehicle whose source BLK could not be cloned must not fall back to the player's
+            // modified ID: exclude it from the bot pool until its clone is available at a restart.
+            const activeReadyClones = new Set<string>(bootEditableAiBaseIds);
+            const uncloneableModIds = new Set<string>();
+            const needsCloneBaseIds = new Set<string>();
+              for (const [vehId, ov] of Object.entries(store.vehicles)) {
+              if (!hasAnyVehicleOverride(ov)) continue;
+              needsCloneBaseIds.add(isAiCloneId(vehId) ? aiBaseId(vehId) : vehId);
+            }
+            for (const baseId of needsCloneBaseIds) {
+              if (bootReadyAiClones.has(baseId.toLowerCase())) {
+                activeReadyClones.add(baseId);
+              } else if (typeof inspector.isModVehicle === 'function' && inspector.isModVehicle(baseId) === true) {
+                uncloneableModIds.add(baseId);
+              }
+            }
+            if (uncloneableModIds.size > 0) {
+              const filtered = filterCustomBotsForAiIsolation(nextPool, uncloneableModIds);
+              if (filtered.excludedCount > 0) {
+                nextPool = filtered.pool;
+                changed = true;
+                ctx.logger.info(`AI mod-vehicle isolation: excluded ${filtered.excludedCount} bot entries whose source AI clone is not ready`);
+              }
             }
             if (activeReadyClones.size > 0) {
               const redirected = redirectCustomBotsToStockAiClones(nextPool, activeReadyClones);
               if (redirected.redirectedCount > 0) {
                 nextPool = redirected.pool;
                 changed = true;
-                ctx.logger.info(`AI stock-clone isolation: redirected ${redirected.redirectedCount} bot entries to stock __wto_ai clones`);
+                ctx.logger.info(`AI clone isolation: redirected ${redirected.redirectedCount} bot entries to untouched-data __wto_ai clones`);
               }
+            }
             }
 
             if (changed) {
@@ -3610,7 +5066,7 @@ export default {
       }
 
       const stats = syncAndReport();
-      ctx.logger.info(`synced client BLK patches: ${stats.wpcostOps} wpcost ops, ${stats.acesFiles} aces files, ${stats.privateWeapons} private weapons, ${stats.aiClones} AI stock clones, ${stats.infantryGuns ?? 0} infantry gun templates${stats.skipped ? ' (skipped: stock packs unreadable)' : ''}`);
+      ctx.logger.info(`synced client BLK patches: ${stats.wpcostOps} wpcost ops, ${stats.acesFiles} aces files, ${stats.privateWeapons} private weapons, ${stats.aiClones} AI clones, ${stats.infantryGuns ?? 0} infantry gun templates${stats.skipped ? ' (skipped: stock packs unreadable)' : ''}`);
     };
 
     ctx.hooks.onCataloguesReady((catalogues) => {
@@ -3625,6 +5081,8 @@ export default {
       ok: true,
       panelUrl: `http://127.0.0.1:${ctx.port}/mods/jiabailisan.vehicle-editor/panel`,
       totalVehicles: indexedList.length,
+      baseVehicles: indexedList.filter((item) => item.isAiVersion !== true).length,
+      aiVersions: indexedList.filter((item) => item.isAiVersion === true).length,
       modifiedVehicles: Object.keys(store.vehicles).length,
       wpcostOps: lastPatchStats.wpcostOps,
       acesFiles: lastPatchStats.acesFiles,
@@ -3747,6 +5205,10 @@ export default {
         const maxBr = req.query.maxBr ? Number(req.query.maxBr) : 0;
         const sortBy = (req.query.sort ?? 'default').trim();
         const onlyModified = req.query.onlyModified === '1' || req.query.onlyModified === 'true';
+        const onlyModVehicles = req.query.onlyModVehicles === '1' || req.query.onlyModVehicles === 'true';
+        const aiPoolOnly = req.query.aiPoolOnly === '1' || req.query.aiPoolOnly === 'true';
+        const edition = (req.query.edition ?? 'all').trim().toLowerCase();
+        const aiCategoryFilter = (req.query.aiCategory ?? '').trim().toLowerCase();
         const limit = Math.min(200, Math.max(10, Number(req.query.limit) || 80));
         const offset = Math.max(0, Number(req.query.offset) || 0);
 
@@ -3754,7 +5216,12 @@ export default {
         for (const item of indexedList) {
           const entry = store.vehicles[item.id];
           const isModified = Boolean(entry);
+          if (edition === 'ai' && !item.isAiVersion) continue;
+          if (edition === 'player' && item.isAiVersion) continue;
+          if (aiPoolOnly && !item.aiBotClass) continue;
+          if (aiCategoryFilter && !(item.aiCategories ?? []).some((category) => category === aiCategoryFilter)) continue;
           if (onlyModified && !isModified) continue;
+          if (onlyModVehicles && !item.isModVehicle) continue;
           if (country && item.country !== country) continue;
           if (unitClass && item.unitClass !== unitClass) continue;
           const eff = getEffectiveValues(item);
@@ -3789,6 +5256,19 @@ export default {
             reqExp: eff.reqExp,
             value: eff.value,
             costGold: eff.costGold,
+            isModVehicle: item.isModVehicle === true,
+            isAiVersion: item.isAiVersion === true,
+            aiOf: item.aiOf ?? '',
+            hasAiVersion: item.isAiVersion === true ? true : indexedById.has(toAiCloneId(item.id)),
+            aiCategories: item.aiCategories ?? [],
+            aiCategory: item.aiCategory ?? '',
+            aiBotClass: item.aiBotClass ?? null,
+            goldenEagles: item.goldenEagles ?? 0,
+            researchType: item.researchType ?? '',
+            onlyShownWhenOwned: item.onlyShownWhenOwned === true,
+            partsCount: item.partsCount ?? 0,
+            aiAllowed: aiPoolAllowedForVehicle(item),
+            aiWeight: aiPoolWeightForVehicle(item),
             modified: isModified,
             overrideCount: entry
               ? Object.keys(entry.wpcost).length
@@ -3815,7 +5295,14 @@ export default {
           ok: true,
           total: matched.length,
           totalVehicles: indexedList.length,
+          baseVehicles: indexedList.filter((item) => item.isAiVersion !== true).length,
+          aiVersions: indexedList.filter((item) => item.isAiVersion === true).length,
+          modVehicles: indexedList.filter((item) => item.isModVehicle === true).length,
           modifiedVehicles: Object.keys(store.vehicles).length,
+          modifiedBaseVehicles: Object.entries(store.vehicles)
+            .filter(([entryId, entry]) => !isAiCloneId(entryId) && hasAnyVehicleOverride(entry)).length,
+          modifiedAiVersions: Object.entries(store.vehicles)
+            .filter(([entryId, entry]) => isAiCloneId(entryId) && hasAnyVehicleOverride(entry)).length,
           modifiedGlobals: Object.keys(store.globals ?? {}).length,
           activeProfile: store.activeProfile,
           activeProfileName: activeProf?.name ?? store.activeProfile,
@@ -3849,6 +5336,19 @@ export default {
             premiumPack: item.premiumPack,
             gift: item.gift,
             event: item.event,
+            isModVehicle: item.isModVehicle === true,
+            isAiVersion: item.isAiVersion === true,
+            aiOf: item.aiOf ?? '',
+            hasAiVersion: item.isAiVersion === true ? true : indexedById.has(toAiCloneId(item.id)),
+            aiCategories: item.aiCategories ?? [],
+            aiCategory: item.aiCategory ?? '',
+            aiBotClass: item.aiBotClass ?? null,
+            goldenEagles: item.goldenEagles ?? 0,
+            researchType: item.researchType ?? '',
+            onlyShownWhenOwned: item.onlyShownWhenOwned === true,
+            partsCount: item.partsCount ?? 0,
+            aiAllowed: aiPoolAllowedForVehicle(item),
+            aiWeight: aiPoolWeightForVehicle(item),
             requires: item.requires ?? '',
             defaultAcesTarget,
             availableAcesBlks: discoveredBlks,
@@ -3880,7 +5380,7 @@ export default {
             error: 'NO_ACES_BLK_FOUND',
           });
         }
-        const inspected = inspector.inspectAcesBlk(targetPath);
+        const inspected = inspector.inspectAcesBlkForVehicle(targetPath, id);
         return jsonResponse({
           ...inspected,
           availableBlks,
@@ -3950,7 +5450,9 @@ export default {
             text: savedRaw,
           });
         }
-        const stockRes = inspector.readStockAcesBlkRawText(requestedPath);
+        const stockRes = id
+          ? inspector.readBaselineAcesRawTextForVehicle(id, requestedPath)
+          : inspector.readStockAcesBlkRawText(requestedPath);
         if (!stockRes.ok) return jsonResponse(stockRes, 404);
         return jsonResponse({
           ok: true,
@@ -4053,8 +5555,8 @@ export default {
         const cleanedWpcostRaw = sanitizeGenericBlkOps(payload.wpcostRawOps);
         const cleanedAces = sanitizeAcesPatches(payload.acesPatches);
         for (const patch of cleanedAces) {
-          if (inspector.hasAcesBlk(patch.targetBlk) === false) {
-            return jsonResponse({ ok: false, error: 'TARGET_BLK_NOT_FOUND', targetBlk: patch.targetBlk }, 400);
+          if (!isAllowedAcesTargetForVehicle(id, patch.targetBlk)) {
+            return jsonResponse({ ok: false, error: 'TARGET_BLK_NOT_ALLOWED', targetBlk: patch.targetBlk }, 400);
           }
         }
         const rawWpcostText = typeof payload.wpcostRawText === 'string' && payload.wpcostRawText.length > 0
@@ -4073,8 +5575,8 @@ export default {
         const cleanedAcesRawTexts = sanitizeAcesRawTexts(payload.acesRawTexts);
         if (cleanedAcesRawTexts) {
           for (const [targetBlk, rawText] of Object.entries(cleanedAcesRawTexts)) {
-            if (inspector.hasAcesBlk(targetBlk) === false) {
-              return jsonResponse({ ok: false, error: 'TARGET_BLK_NOT_FOUND', targetBlk }, 400);
+            if (!isAllowedAcesTargetForVehicle(id, targetBlk)) {
+              return jsonResponse({ ok: false, error: 'TARGET_BLK_NOT_ALLOWED', targetBlk }, 400);
             }
             try {
               parseBlkText(rawText);
@@ -4275,15 +5777,79 @@ export default {
         let remappedFiles = 0;
         const toBlks = inspector.findVehicleAcesBlks(toId);
         const toBlkSet = new Set(toBlks.map((b) => b.toLowerCase()));
+        const aiPrefixTarget = (low: string): string => {
+          const aiId = deriveAiIdFromOwnedPath(low);
+          if (!aiId) return low;
+          let name = low.slice(low.lastIndexOf('/') + 1);
+          const prefix = aiId.toLowerCase() + '_';
+          if (name.startsWith(prefix)) name = name.slice(prefix.length);
+          const numbered = /^(\d+)_(.+)$/.exec(name);
+          if (numbered) name = numbered[2];
+          const kind = low.startsWith('gamedata/sensors/') ? 'sensors'
+            : low.startsWith('gamedata/flightmodels/weaponpresets/') ? 'presets' : 'other';
+          return kind + ':' + name;
+        };
+        const copyKindOf = (low: string): 'weapons' | 'sensors' | 'presets' | undefined => {
+          if (low.startsWith('gamedata/weapons/') && !low.includes('/wto_private/')) return 'weapons';
+          if (low.startsWith('gamedata/sensors/')) return 'sensors';
+          if (low.startsWith('gamedata/flightmodels/weaponpresets/')) return 'presets';
+          return undefined;
+        };
+        const toTargetByLogical = new Map<string, string>();
+        const rememberTarget = (blkPath: string): void => {
+          const low = blkPath.replaceAll('\\', '/').toLowerCase();
+          const kind = copyKindOf(low);
+          if (!kind) return;
+          toBlkSet.add(low);
+          const suffix = low.includes('/wto_ai/') ? aiPrefixTarget(low).split(':').slice(1).join(':') : low.slice(low.lastIndexOf('/') + 1);
+          const key = kind + ':' + suffix;
+          if (!toTargetByLogical.has(key)) toTargetByLogical.set(key, blkPath);
+        };
+        for (const b of toBlks) rememberTarget(b);
+        const mapTarget = (targetBlk: string): string | undefined => {
+          const low = targetBlk.replaceAll('\\', '/').replace(/^\/+/, '').toLowerCase();
+          if (toBlkSet.has(low)) return toBlks.find((b) => b.toLowerCase() === low) ?? low;
+          const kind = copyKindOf(low);
+          if (kind === 'sensors' || kind === 'presets') {
+            const suffix = low.includes('/wto_ai/') ? aiPrefixTarget(low).split(':').slice(1).join(':') : low.slice(low.lastIndexOf('/') + 1);
+            return toTargetByLogical.get(kind + ':' + suffix);
+          }
+          return undefined;
+        };
+        const mapOps = (ops: readonly GenericBlkOpSpec[]): GenericBlkOpSpec[] => {
+          const cloned = JSON.parse(JSON.stringify(ops)) as GenericBlkOpSpec[];
+          for (const op of cloned) {
+            if (op.name.toLowerCase() !== 'blk' || op.type !== 'string' || typeof op.value !== 'string') continue;
+            const mapped = mapTarget(op.value);
+            if (mapped) op.value = mapped;
+          }
+          return cloned;
+        };
+        const mapRawRefs = (rawText: string): string => {
+          try {
+            const tree = parseBlkText(rawText);
+            let changed = false;
+            visitBlkParams(tree, (param) => {
+              if (param.name.toLowerCase() !== 'blk' || param.value.type !== 'string') return;
+              const mapped = mapTarget(String(param.value.value));
+              if (mapped && mapped !== param.value.value) {
+                param.value = { type: 'string', value: mapped };
+                changed = true;
+              }
+            });
+            return changed ? formatBlkText(tree) : rawText;
+          } catch {
+            return rawText;
+          }
+        };
         // Also collect weapon BLKs already swapped onto destination (or newly mapped below)
         const registerSwappedBlks = (patches: readonly AcesPatchEntry[]): void => {
           for (const patch of patches) {
             for (const op of patch.ops) {
               if (op.name.toLowerCase() === 'blk' && op.type === 'string' && typeof op.value === 'string') {
                 const norm = op.value.trim().replaceAll('\\', '/').replace(/^\/+/, '').toLowerCase();
-                if ((norm.startsWith('gamedata/weapons/') || norm.startsWith('gamedata/sensors/')) && norm.endsWith('.blk')) {
-                  toBlkSet.add(norm);
-                }
+                if ((norm.startsWith('gamedata/weapons/') || norm.startsWith('gamedata/sensors/')
+                  || norm.startsWith('gamedata/flightmodels/weaponpresets/')) && norm.endsWith('.blk')) rememberTarget(norm);
               }
             }
           }
@@ -4305,15 +5871,15 @@ export default {
             const tl = patch.targetBlk.toLowerCase();
             if (fromPrimary && tl === fromPrimary) {
               if (toPrimary && inspector.hasAcesBlk(toPrimary) !== false) {
-                mappedUnitAndFm.push({ targetBlk: toPrimary, ops: JSON.parse(JSON.stringify(patch.ops)) as GenericBlkOpSpec[] });
+                mappedUnitAndFm.push({ targetBlk: toPrimary, ops: mapOps(patch.ops) });
                 remappedFiles++;
               }
             } else if (fromFm && tl === fromFm) {
               if (toFm && inspector.hasAcesBlk(toFm) !== false) {
-                mappedUnitAndFm.push({ targetBlk: toFm, ops: JSON.parse(JSON.stringify(patch.ops)) as GenericBlkOpSpec[] });
+                mappedUnitAndFm.push({ targetBlk: toFm, ops: mapOps(patch.ops) });
                 remappedFiles++;
               }
-            } else if (tl.startsWith('gamedata/weapons/') || tl.startsWith('gamedata/sensors/')) {
+            } else if (tl.startsWith('gamedata/weapons/') || tl.startsWith('gamedata/sensors/') || tl.startsWith('gamedata/flightmodels/weaponpresets/')) {
               sharedCandidates.push(patch);
             }
           }
@@ -4322,9 +5888,9 @@ export default {
           // Only carry weapon/sensor patches that destination actually mounts so private-weapon cloning
           // never falls back to patching an unmounted shared weapon globally.
           for (const patch of sharedCandidates) {
-            const tl = patch.targetBlk.toLowerCase();
-            if (toBlkSet.has(tl) && inspector.hasAcesBlk(tl) !== false) {
-              mappedPatches.push({ targetBlk: tl, ops: JSON.parse(JSON.stringify(patch.ops)) as GenericBlkOpSpec[] });
+            const mappedTarget = mapTarget(patch.targetBlk);
+            if (mappedTarget && isAllowedAcesTargetForVehicle(toId, mappedTarget)) {
+              mappedPatches.push({ targetBlk: mappedTarget, ops: mapOps(patch.ops) });
               remappedFiles++;
             }
           }
@@ -4345,9 +5911,11 @@ export default {
         if (includeAces && src.acesRawTexts) {
           for (const [k, v] of Object.entries(src.acesRawTexts)) {
             const kl = k.toLowerCase();
-            if (!kl.startsWith('gamedata/weapons/') && !kl.startsWith('gamedata/sensors/')) continue;
-            if (!toBlkSet.has(kl) || inspector.hasAcesBlk(kl) === false) continue;
-            nextAcesRawTexts = { ...(nextAcesRawTexts ?? {}), [kl]: v };
+            if (!kl.startsWith('gamedata/weapons/') && !kl.startsWith('gamedata/sensors/')
+              && !kl.startsWith('gamedata/flightmodels/weaponpresets/')) continue;
+            const mappedTarget = mapTarget(kl);
+            if (!mappedTarget || !isAllowedAcesTargetForVehicle(toId, mappedTarget)) continue;
+            nextAcesRawTexts = { ...(nextAcesRawTexts ?? {}), [mappedTarget.toLowerCase()]: mapRawRefs(v) };
             remappedFiles++;
           }
         }
@@ -4696,6 +6264,9 @@ export default {
           if (typeof s.excludeModifiedFromAi === 'boolean') {
             store.settings.excludeModifiedFromAi = s.excludeModifiedFromAi;
           }
+          if (s.aiPool !== undefined) {
+            store.settings.aiPool = sanitizeAiPoolSettings(s.aiPool);
+          }
         }
         let importedCount = 0;
         const importedIds: string[] = [];
@@ -4709,13 +6280,13 @@ export default {
           if (wpcostRawText !== undefined) {
             try { parseBlkText(wpcostRawText); } catch { wpcostRawText = undefined; }
           }
-          const aces = sanitizeAcesPatches(rec.aces).filter((p) => inspector.hasAcesBlk(p.targetBlk) !== false);
+          const aces = sanitizeAcesPatches(rec.aces).filter((p) => isAllowedAcesTargetForVehicle(vehId, p.targetBlk));
           const rawAcesTexts = sanitizeAcesRawTexts(rec.acesRawTexts);
           let acesRawTexts: Record<string, string> | undefined;
           if (rawAcesTexts) {
             const filtered: Record<string, string> = {};
             for (const [k, v] of Object.entries(rawAcesTexts)) {
-              if (inspector.hasAcesBlk(k) === false) continue;
+              if (!isAllowedAcesTargetForVehicle(vehId, k)) continue;
               try { parseBlkText(v); filtered[k] = v; } catch { /* skip invalid raw BLK */ }
             }
             if (Object.keys(filtered).length > 0) acesRawTexts = filtered;
@@ -4794,6 +6365,7 @@ export default {
         const minBr = filterObj.minBr ? Number(filterObj.minBr) : 0;
         const maxBr = filterObj.maxBr ? Number(filterObj.maxBr) : 0;
         const onlyModified = filterObj.onlyModified === true || filterObj.onlyModified === '1' || filterObj.onlyModified === 'true';
+        const edition = typeof filterObj.edition === 'string' ? filterObj.edition.trim().toLowerCase() : 'all';
         const rawFactor = Number(payload.rewardFactor);
         const rewardFactor = Number.isFinite(rawFactor) ? Math.min(100, Math.max(0.1, rawFactor)) : 2;
         const rawCombatFactor = Number(payload.combatFactor);
@@ -4844,6 +6416,8 @@ export default {
 
         const targets: IndexedVehicle[] = [];
         for (const item of indexedList) {
+          if (edition === 'ai' && item.isAiVersion !== true) continue;
+          if (edition === 'player' && item.isAiVersion === true) continue;
           const isModified = Boolean(store.vehicles[item.id]);
           if (onlyModified && !isModified) continue;
           if (country && item.country !== country) continue;
@@ -5343,9 +6917,68 @@ export default {
           return false;
         };
 
+        const readArmorStatus = async (timeoutMs = 2500): Promise<Record<string, unknown> | undefined> => {
+          try {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+            try {
+              const r = await fetch(statusUrl, { signal: ctrl.signal });
+              if (!r.ok) return undefined;
+              const data: unknown = await r.json();
+              return data && typeof data === 'object' ? data as Record<string, unknown> : undefined;
+            } finally {
+              clearTimeout(timer);
+            }
+          } catch {
+            return undefined;
+          }
+        };
+
+        const normalizeFsPath = (p: string): string => {
+          const resolved = resolve(p);
+          return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+        };
+
         let alive = await checkAlive(450);
         let launchedServer = false;
         let binPathUsed = '';
+
+        // A previously launched armor tool may still be running from before this update (or against
+        // another game folder). Older binaries cannot index addon GRPs, so restart them once instead
+        // of reusing a process that would keep showing "not found in game .grp index" for mod models.
+        if (alive) {
+          const status = await readArmorStatus();
+          const isArmorTool = status !== undefined
+            && typeof status.gameFolder === 'string'
+            && typeof status.grpCount === 'number';
+          if (isArmorTool) {
+            const sameGame = normalizeFsPath(String(status.gameFolder)) === normalizeFsPath(ctx.gameFolder);
+            const supportsAddonGrps = status.addonGrpIndex === true;
+            if (!sameGame || !supportsAddonGrps) {
+              try {
+                const ctrl = new AbortController();
+                const timer = setTimeout(() => ctrl.abort(), 1000);
+                try {
+                  await fetch(`http://127.0.0.1:${armorPort}/api/shutdown`, { method: 'POST', signal: ctrl.signal });
+                } finally {
+                  clearTimeout(timer);
+                }
+              } catch {
+                // Best effort; the readiness loop below decides whether it is safe to start a new instance.
+              }
+              for (let attempt = 0; attempt < 30; attempt++) {
+                await new Promise((r) => setTimeout(r, 100));
+                if (!(await checkAlive(180))) {
+                  alive = false;
+                  break;
+                }
+              }
+              if (alive) {
+                ctx.logger.warn(`wto-armor-editor on port ${armorPort} did not restart after shutdown; close the old process manually if mod vehicle models are missing`);
+              }
+            }
+          }
+        }
 
         if (!alive) {
           const exeName = process.platform === 'win32' ? 'wto-armor-editor.exe' : 'wto-armor-editor';
@@ -5413,11 +7046,13 @@ export default {
       if (req.method === 'GET' && apiPath === '/armor/vehicles') {
         const vehicles = indexedList.map((item) => ({
           id: item.id,
-          name: item.nameZh || item.nameEn || item.id,
+          name: (item.isAiVersion ? 'AI · ' : '') + (item.nameZh || item.nameEn || item.id),
           nameZh: item.nameZh,
           nameEn: item.nameEn,
           country: item.country,
           unitClass: item.unitClass,
+          isAiVersion: item.isAiVersion === true,
+          aiOf: item.aiOf ?? '',
           modified: Object.hasOwn(store.vehicles, item.id),
         }));
         return jsonResponse({ ok: true, vehicles });
@@ -5433,7 +7068,7 @@ export default {
           return !l.includes('/weapons/') && !l.includes('/flightmodels/fm/') && !l.includes('/sensors/') && !l.includes('/weaponpresets/');
         }) ?? blks[0];
         if (!unitBlkPath) return jsonResponse({ ok: false, error: 'UNIT_BLK_NOT_FOUND', id }, 404);
-        const unitTree = inspector.readStockAcesBlkTree(unitBlkPath);
+        const unitTree = inspector.readBaselineAcesBlkTreeForVehicle(id, unitBlkPath);
         if (!unitTree) return jsonResponse({ ok: false, error: 'UNIT_BLK_UNREADABLE', id, unitBlkPath }, 503);
 
         const savedVeh = Object.hasOwn(store.vehicles, id) ? store.vehicles[id] : undefined;
@@ -5487,7 +7122,7 @@ export default {
           return !l.includes('/weapons/') && !l.includes('/flightmodels/fm/') && !l.includes('/sensors/') && !l.includes('/weaponpresets/');
         }) ?? blks[0];
         if (!unitBlkPath) return jsonResponse({ ok: false, error: 'UNIT_BLK_NOT_FOUND', id }, 404);
-        const unitTree = inspector.readStockAcesBlkTree(unitBlkPath);
+        const unitTree = inspector.readBaselineAcesBlkTreeForVehicle(id, unitBlkPath);
         if (!unitTree) return jsonResponse({ ok: false, error: 'UNIT_BLK_UNREADABLE', id, unitBlkPath }, 503);
 
         const rawOps = sanitizeGenericBlkOps(payload.ops);
@@ -5616,6 +7251,36 @@ export default {
         const stats = persistAndSync();
         ctx.logger.info(`updated settings: privateWeapons=${store.settings.privateWeapons}, excludeModifiedFromAi=${store.settings.excludeModifiedFromAi}`);
         return jsonResponse({ ok: true, settings: store.settings, patchStats: stats });
+      }
+
+      // GET /api/ai-pool — AI bot-pool category switches, weights and per-vehicle rules.
+      if (req.method === 'GET' && apiPath === '/ai-pool') {
+        const counts: Record<string, number> = {};
+        for (const category of AI_POOL_CATEGORIES) counts[category] = 0;
+        for (const meta of aiVehicleMetaById.values()) {
+          if (!meta.botClass) continue;
+          for (const category of meta.categories) counts[category] = (counts[category] ?? 0) + 1;
+        }
+        return jsonResponse({
+          ok: true,
+          settings: currentAiPoolSettings(),
+          categories: AI_POOL_CATEGORIES,
+          counts,
+          totalBaseVehicles: aiVehicleMetaById.size,
+        });
+      }
+
+      // POST /api/ai-pool — save the whole settings object. This only changes bot-pool selection;
+      // it does not write client packs, so no game restart is needed for the server-side pool.
+      if (req.method === 'POST' && apiPath === '/ai-pool') {
+        const payload = parseJsonBody(req.body);
+        if (!payload) return jsonResponse({ ok: false, error: 'INVALID_AI_POOL_PAYLOAD' }, 400);
+        const raw = payload.settings !== undefined ? payload.settings : payload;
+        const next = sanitizeAiPoolSettings(raw);
+        store.settings.aiPool = next;
+        ctx.storage.shared().write(store);
+        ctx.logger.info(`updated AI bot pool: ${Object.entries(next.categories).filter(([, value]) => value.enabled).map(([key]) => key).join(', ') || 'none'} enabled, ${Object.keys(next.rules).length} vehicle rules`);
+        return jsonResponse({ ok: true, settings: next });
       }
 
       return jsonResponse({ ok: false, error: 'NOT_FOUND' }, 404);

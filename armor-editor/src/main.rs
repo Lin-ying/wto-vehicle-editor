@@ -580,6 +580,7 @@ fn main() {
                         "gameFolder": game_dir.to_string_lossy(),
                         "grpCount": index.grp_count,
                         "resCount": index.res_to_grp.len(),
+                        "addonGrpIndex": true,
                         "modUrl": effective_mod_url,
                         "modConnected": mod_alive,
                     })

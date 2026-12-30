@@ -40,7 +40,7 @@ function readManifestVersion(): string {
   } catch {
     // Fallback below
   }
-  return '1.7.2';
+  return '1.9.2';
 }
 
 export const PANEL_ASSET_VERSION = readManifestVersion();
