@@ -16,9 +16,10 @@
     </div>
     <div class="header-actions">
       <button class="small" id="btnProfilesModal" title="管理多套参数方案（一键切换、新建、克隆或删除）">🗂 方案: 默认</button>
+      <button class="small" id="btnAiPool" title="控制 Bot 可以使用哪些载具（研发、金币、联队、礼包、活动等）以及各类/单车的相对权重">🤖 AI 选车</button>
       <button class="small" id="btnGlobalPage" title="进入全游全局参数编辑页（explosive.blk、armor_classes.blk、gameparams.blk、crew_skills.blk 等 32 个全局文件，支持精密汉化、分类与原始格式编辑）">🌐 全局参数</button>
       <button class="small" id="btnPrivateWeapons" title="开启后修改武器/挂架容器 BLK 时自动克隆为当前载具专属私有文件，不污染其他载具或 AI">私有武器克隆: 开</button>
-      <button class="small" id="btnAiIsolation" title="开启后自动为改过性能的载具生成原版 AI 副本（__wto_ai），AI 照常满编出战且始终保持原版性能，不减少可用载具（重启游戏生效）">AI 原版隔离: 开</button>
+      <button class="small" id="btnAiIsolation" title="开启后 Bot 使用独立的 __wto_ai 版本：列表中的 AI 版可像玩家版一样单独编辑性能、武器、传感器、装甲与经济参数，模组载具从源模组未修改的 BLK 生成基线；玩家版与 AI 版互不影响。关闭后 Bot 直接使用玩家版，AI 版改动暂不写入补丁（重启游戏生效）">AI 原版隔离: 开</button>
       <button class="small" id="btnCopyUrl" title="直接拉起系统默认外部浏览器（Chrome/Edge）打开当前载具编辑面板">通过外部浏览器打开</button>
       <button class="small" id="btnArmor3d" title="直接拉起外部浏览器打开 3D 装甲编辑器（wto-armor-editor，端口 27088）以 3D 高亮可视化修改当前载具装甲">🛡 3D 装甲</button>
       <button class="small" id="btnBatchModal">批量操作</button>
@@ -48,7 +49,15 @@
             <option value="9">Rank IX</option>
           </select>
           <label class="check-label"><input type="checkbox" id="onlyModCheck"> <span id="t_onlyMod">仅已修改</span></label>
+          <label class="check-label"><input type="checkbox" id="onlyModVehicleCheck"> <span id="t_onlyModVehicle">仅模组载具</span></label>
           <button class="small" id="btnClearFilter">重置</button>
+        </div>
+        <div class="filter-row">
+          <select id="versionSelect">
+            <option value="all" id="t_verAll">全部版本</option>
+            <option value="player" id="t_verPlayer">玩家版</option>
+            <option value="ai" id="t_verAi">AI 版</option>
+          </select>
         </div>
         <div class="filter-row-3">
           <input id="minBrInput" type="number" step="0.3" min="1" max="16" placeholder="BR ≥" style="min-width:0">
@@ -627,6 +636,36 @@
 </div>
 
 <div class="toast" id="toast"></div>
+
+<!-- AI bot pool customization modal -->
+<div class="modal-backdrop" id="aiPoolModal">
+  <div class="modal-card" style="width:900px;max-height:90vh;display:flex;flex-direction:column">
+    <h3 id="aiPoolTitle">🤖 AI 选车与概率</h3>
+    <p id="aiPoolDesc" style="font-size:12px;margin-bottom:8px"></p>
+    <div style="font-size:11px;color:var(--accent);font-weight:600;margin-bottom:4px" id="aiPoolCategoriesTitle"></div>
+    <div id="aiPoolCategories" style="max-height:24vh;overflow:auto;border:1px solid var(--border);border-radius:6px;background:#0e141c;padding:4px 8px;margin-bottom:8px"></div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+      <span id="aiPoolNewWeightLabel" style="font-size:12px"></span>
+      <input id="aiPoolNewWeight" type="number" min="0.01" max="100" step="0.1" value="1" style="width:80px">
+      <span id="aiPoolNewWeightHint" style="font-size:11px;color:var(--muted)"></span>
+    </div>
+    <div style="display:flex;gap:6px;margin-bottom:6px">
+      <input id="aiPoolSearch" type="text" style="flex:1">
+      <select id="aiPoolCategoryFilter" style="width:170px"></select>
+    </div>
+    <div id="aiPoolStats" style="font-size:11px;color:var(--muted);margin-bottom:4px"></div>
+    <div id="aiPoolList" style="flex:1;overflow:auto;max-height:38vh;border:1px solid var(--border);border-radius:6px;background:#0e141c;padding:4px"></div>
+    <div style="display:flex;align-items:center;gap:6px;margin-top:8px;flex-wrap:wrap">
+      <button class="small" id="btnAiPoolPrev"></button>
+      <span id="aiPoolPageInfo" style="font-size:11px;color:var(--muted)"></span>
+      <button class="small" id="btnAiPoolNext"></button>
+      <span style="flex:1"></span>
+      <button class="small" id="btnAiPoolResetDefaults"></button>
+      <button class="small primary" id="btnAiPoolSave"></button>
+      <button class="small" id="btnAiPoolClose"></button>
+    </div>
+  </div>
+</div>
 
 <script src="/mods/jiabailisan.vehicle-editor/assets/i18n.js?v={{ASSET_VERSION_I18N}}"></script>
 <script src="/mods/jiabailisan.vehicle-editor/assets/tuning.js?v={{ASSET_VERSION_TUNING}}"></script>

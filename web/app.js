@@ -2412,7 +2412,9 @@ const UI_TEXT = {
     exportBtn: '导出配置', importBtn: '导入配置', resetAllBtn: '全部还原',
     searchPh: '搜索载具 ID / 中文名 / 英文名...',
     allCountries: '全部国家', allClasses: '全部兵种', allRanks: '全部等级',
-    onlyMod: '仅已修改', clearFilter: '重置', prev: '上一页', next: '下一页',
+    onlyMod: '仅已修改', onlyModVehicle: '仅模组载具', modVehicleBadge: '模组', modVehicleTag: '模组载具', clearFilter: '重置', prev: '上一页', next: '下一页',
+    verAll: '全部版本', verPlayer: '玩家版', verAi: 'AI 版', aiVersionBadge: 'AI', aiVersionTag: 'Bot 使用的独立 AI 版本',
+    switchToAi: '编辑 AI 版', switchToPlayer: '编辑玩家版', aiIsoOffAiWarning: 'AI 隔离已关闭：AI 版改动暂不写入补丁',
     emptyTitle: '请从左侧选择一辆载具',
     emptyDesc: '选中载具后将自动识别其所属大类（地面载具 / 固定翼 / 直升机 / 水面载具），按专属功能分区列出全部可修改参数，并将高频参数置顶标注。',
     presets: '快捷预设:', pFreeRepair: '0 维修费', pDouble: '2× 收益倍率', pCheap: '1 银狮购车 / 0 研发', pSyncBr: '三模式 BR 同步为历史',
@@ -2442,9 +2444,9 @@ const UI_TEXT = {
     igPrivateTip: '保存时写入该单位专属的枪械模板与弹药副本：其他单位与 AI 步兵继续使用原版数值',
     aiIsoOn: 'AI 原版隔离: 开',
     aiIsoOff: 'AI 原版隔离: 关',
-    aiIsoTitle: '开启后自动为改过性能的载具与步兵克隆原版 AI 副本（__wto_ai）：AI 照常满编出战且始终保持原版性能，不减少可用单位；副本沿用原单位的多语言名称，与原单位同名（重启游戏生效）',
-    aiIsoOnToast: '已开启 AI 原版副本隔离（已生成 {n} 个原版 AI 副本）：AI 照常满编出战且保持原版性能，重启游戏后生效。',
-    aiIsoOffToast: '已关闭 AI 原版副本隔离（已清理原版 AI 副本）：重启游戏后 AI 将直接使用当前改版单位。',
+    aiIsoTitle: '开启后 Bot 使用独立的 __wto_ai 版本（模组载具从源模组未修改的 BLK 构建基线），列表中的 AI 版可像玩家版一样单独编辑，玩家版与 AI 版互不影响；关闭后 Bot 直接使用玩家版（重启游戏生效）',
+    aiIsoOnToast: '已开启 AI 独立版本隔离（已生成 {n} 个 AI 版本）：Bot 使用可单独编辑的 AI 版，重启游戏后生效。',
+    aiIsoOffToast: '已关闭 AI 独立版本隔离（已清理 AI 副本）：重启游戏后 Bot 将直接使用玩家版。',
     aiIsoFail: '更新设置失败：',
     backToVehicles: '← 返回载具参数编辑',
     globalSearchPh: '搜索全局文件名 / 参数用途（如 explosive、超压、装甲、乘员）...',
@@ -2488,7 +2490,9 @@ const UI_TEXT = {
     exportBtn: 'Export', importBtn: 'Import', resetAllBtn: 'Reset All',
     searchPh: 'Search vehicle ID / name...',
     allCountries: 'All Countries', allClasses: 'All Classes', allRanks: 'All Ranks',
-    onlyMod: 'Modified', clearFilter: 'Reset', prev: 'Prev', next: 'Next',
+    onlyMod: 'Modified', onlyModVehicle: 'Mod vehicles', modVehicleBadge: 'Mod', modVehicleTag: 'Mod vehicle', clearFilter: 'Reset', prev: 'Prev', next: 'Next',
+    verAll: 'All versions', verPlayer: 'Player version', verAi: 'AI version', aiVersionBadge: 'AI', aiVersionTag: 'Independent AI version used by bots',
+    switchToAi: 'Edit AI version', switchToPlayer: 'Edit player version', aiIsoOffAiWarning: 'AI isolation is off: AI-version edits are not written to packs',
     emptyTitle: 'Select a vehicle on the left',
     emptyDesc: 'Automatically detects vehicle domain (Ground / Aircraft / Helicopter / Naval) and presents curated common parameters plus full BLK trees.',
     presets: 'Presets:', pFreeRepair: '0 Repair', pDouble: '2× Rewards', pCheap: '1 SL / 0 RP', pSyncBr: 'Sync BR to RB',
@@ -2518,9 +2522,9 @@ const UI_TEXT = {
     igPrivateTip: 'Saved into a gun template and bullet copy private to this unit: other units and AI infantry keep the stock values',
     aiIsoOn: 'AI Stock Clone: ON',
     aiIsoOff: 'AI Stock Clone: OFF',
-    aiIsoTitle: 'When ON, clones untouched stock __wto_ai units for modified vehicles and infantry so AI keeps full lineup diversity with stock performance; each clone keeps its original unit name in every language (takes effect on restart)',
-    aiIsoOnToast: 'AI Stock Clone ON ({n} stock AI clones generated): AI keeps full lineup diversity with stock performance after restart.',
-    aiIsoOffToast: 'AI Stock Clone OFF (clones cleaned up): AI will use your modified units after restart.',
+    aiIsoTitle: 'When ON, bots use independent __wto_ai versions (mod vehicles build their baseline from untouched source-mod BLKs); the AI entries in the list are editable exactly like player vehicles, and the two versions never affect each other. When OFF, bots use the player version directly (takes effect on restart).',
+    aiIsoOnToast: 'AI independent versions ON ({n} AI versions generated): bots use their separately editable AI versions after restart.',
+    aiIsoOffToast: 'AI independent versions OFF (AI clones cleaned up): bots will use the player versions after restart.',
     aiIsoFail: 'Failed to update setting: ',
     backToVehicles: '← Back to Vehicle Parameters',
     globalSearchPh: 'Search global file name / purpose (e.g. explosive, overpressure, armor, crew)...',
@@ -2587,6 +2591,13 @@ function applyUiLanguage() {
   document.getElementById('btnResetAll').textContent = t('resetAllBtn');
   document.getElementById('qInput').placeholder = t('searchPh');
   document.getElementById('t_onlyMod').textContent = t('onlyMod');
+  document.getElementById('t_onlyModVehicle').textContent = t('onlyModVehicle');
+  const verAllEl = document.getElementById('t_verAll');
+  if (verAllEl) verAllEl.textContent = t('verAll');
+  const verPlayerEl = document.getElementById('t_verPlayer');
+  if (verPlayerEl) verPlayerEl.textContent = t('verPlayer');
+  const verAiEl = document.getElementById('t_verAi');
+  if (verAiEl) verAiEl.textContent = t('verAi');
   document.getElementById('btnClearFilter').textContent = t('clearFilter');
   document.getElementById('btnPrev').textContent = t('prev');
   document.getElementById('btnNext').textContent = t('next');
@@ -2761,6 +2772,7 @@ function applyUiLanguage() {
     if (globalSelectedItem) { renderGlobalBlkView(); syncGlobalRawModeUi(); }
   }
   setDirty(isDirty);
+  if (typeof applyAiPoolLanguage === 'function') applyAiPoolLanguage();
 }
 const pageSize = 60;
 let totalItems = 0;
@@ -3086,6 +3098,8 @@ async function loadList(resetPage) {
   const maxBr = document.getElementById('maxBrInput').value.trim();
   const sort = document.getElementById('sortSelect').value;
   const onlyMod = document.getElementById('onlyModCheck').checked;
+  const onlyModVehicle = document.getElementById('onlyModVehicleCheck').checked;
+  const version = document.getElementById('versionSelect').value;
   if (q) params.set('q', q);
   if (country) params.set('country', country);
   if (unitClass) params.set('unitClass', unitClass);
@@ -3094,6 +3108,8 @@ async function loadList(resetPage) {
   if (maxBr) params.set('maxBr', maxBr);
   if (sort && sort !== 'default') params.set('sort', sort);
   if (onlyMod) params.set('onlyModified', '1');
+  if (onlyModVehicle) params.set('onlyModVehicles', '1');
+  if (version && version !== 'all') params.set('edition', version);
   params.set('limit', String(pageSize));
   params.set('offset', String(page * pageSize));
 
@@ -3140,7 +3156,10 @@ async function loadList(resetPage) {
   if (typeof data.modifiedGlobals === 'number') {
     updateGlobalPageButtonLabel(data.modifiedGlobals);
   }
-  document.getElementById('statModified').textContent = data.modifiedVehicles + (lang === 'zh' ? ' 辆已修改' : ' modified');
+  const modifiedBaseCount = typeof data.modifiedBaseVehicles === 'number' ? data.modifiedBaseVehicles : data.modifiedVehicles;
+  const modifiedAiCount = typeof data.modifiedAiVersions === 'number' ? data.modifiedAiVersions : 0;
+  document.getElementById('statModified').textContent = modifiedBaseCount + (lang === 'zh' ? ' 辆已修改' : ' modified')
+    + (modifiedAiCount > 0 ? ' · ' + modifiedAiCount + (lang === 'zh' ? ' 个 AI 版' : ' AI') : '');
   const patchStats = data.patchStats || {};
   const pwCount = patchStats.privateWeapons ? patchStats.privateWeapons : 0;
   let patchStatText = patchStats.skipped
@@ -3156,7 +3175,9 @@ async function loadList(resetPage) {
     aiIsolationEnabled = data.settings.excludeModifiedFromAi;
     updateAiIsolationBtn();
   }
-  document.getElementById('listCount').textContent = (lang === 'zh' ? '匹配 ' : 'Matched ') + data.total + ' / ' + data.totalVehicles;
+  const baseTotal = typeof data.baseVehicles === 'number' ? data.baseVehicles : data.totalVehicles;
+  const aiTotal = typeof data.aiVersions === 'number' ? data.aiVersions : 0;
+  document.getElementById('listCount').textContent = (lang === 'zh' ? '匹配 ' : 'Matched ') + data.total + ' / ' + baseTotal + (aiTotal > 0 ? ' (+' + aiTotal + (lang === 'zh' ? ' AI)' : ' AI)') : '');
   const totalPages = Math.max(1, Math.ceil(data.total / pageSize));
   if (page >= totalPages && data.total > 0) {
     page = totalPages - 1;
@@ -3171,8 +3192,10 @@ async function loadList(resetPage) {
     const active = item.id === selectedId ? ' active' : '';
     const title = lang === 'zh' ? item.nameZh : item.nameEn;
     const modBadge = item.modified ? '<span class="mod-dot">MOD ×' + item.overrideCount + '</span>' : '';
+    const extBadge = item.isModVehicle ? '<span class="badge info" style="margin-left:4px">' + esc(t('modVehicleBadge')) + '</span>' : '';
+    const aiBadge = item.isAiVersion ? '<span class="badge ai" style="margin-left:4px">' + esc(t('aiVersionBadge')) + '</span>' : '';
     return '<div class="veh-item' + active + '" data-id="' + esc(item.id) + '">'
-      + '<div class="veh-title"><span>' + esc(title) + '</span>' + modBadge + '</div>'
+      + '<div class="veh-title"><span>' + esc(title) + '</span>' + aiBadge + extBadge + modBadge + '</div>'
       + '<div class="veh-sub"><span class="mono">' + esc(item.id) + '</span>'
       + '<span>' + esc(countryLabel(item.country)) + ' · R' + esc(ROMAN_RANKS[item.rank] || item.rank) + ' · RB ' + mrankToBr(item.economicRankHistorical) + '</span></div>'
       + '</div>';
@@ -3379,8 +3402,23 @@ function renderEditor() {
   if (v.premiumPack) tags.push('<span class="badge accent">Premium</span>');
   if (v.gift) tags.push('<span class="badge accent">Gift</span>');
   if (v.event) tags.push('<span class="badge accent">Event</span>');
+  if (v.isModVehicle) tags.push('<span class="badge info">' + esc(t('modVehicleTag')) + '</span>');
+  if (v.isAiVersion) tags.push('<span class="badge ai">' + esc(t('aiVersionTag')) + '</span>');
+  if (v.isAiVersion && !aiIsolationEnabled) tags.push('<span class="badge accent">' + esc(t('aiIsoOffAiWarning')) + '</span>');
   if (v.requires) tags.push('<span class="badge">Req: ' + esc(v.requires) + '</span>');
+  if (v.isAiVersion && v.aiOf) {
+    tags.push('<button class="small" id="btnSwitchVersion" data-target="' + esc(v.aiOf) + '">' + esc(t('switchToPlayer')) + '</button>');
+  } else if (!v.isAiVersion && v.hasAiVersion !== false) {
+    tags.push('<button class="small" id="btnSwitchVersion" data-target="' + esc(v.id + '__wto_ai') + '">' + esc(t('switchToAi')) + '</button>');
+  }
   document.getElementById('vehTags').innerHTML = tags.join('');
+  const switchVersionBtn = document.getElementById('btnSwitchVersion');
+  if (switchVersionBtn) {
+    switchVersionBtn.addEventListener('click', () => {
+      const target = switchVersionBtn.getAttribute('data-target');
+      if (target) selectVehicle(target);
+    });
+  }
 
   const sel = document.getElementById('acesFileSelect');
   const files = acesTargetBlkFiles();
@@ -4212,6 +4250,16 @@ function renderCommonPhysView() {
 }
 
 let acesLoadSeq = 0;
+function blkBaselineSourceLabel(source) {
+  const zh = lang === 'zh';
+  if (source === 'ai') return zh ? 'AI 原版基线' : 'AI baseline';
+  if (source === 'stock') {
+    return currentDetail && currentDetail.isModVehicle
+      ? (zh ? '源模组原版' : 'Mod source')
+      : (zh ? '原版备份 stock' : 'Stock');
+  }
+  return zh ? '当前包' : 'Active';
+}
 async function loadAcesBlk(blkPath) {
   if (!currentDetail) return;
   const reqSeq = ++acesLoadSeq;
@@ -4261,7 +4309,7 @@ async function loadAcesBlk(blkPath) {
         }
         fSel.value = matchedOpt.value;
       }
-      document.getElementById('acesSourceBadge').textContent = (res.source === 'stock' ? (lang === 'zh' ? '原版备份 stock' : 'Stock') : (lang === 'zh' ? '当前包' : 'Active')) + ' · ' + res.params.length + (lang === 'zh' ? ' 项' : ' params');
+      document.getElementById('acesSourceBadge').textContent = blkBaselineSourceLabel(res.source) + ' · ' + res.params.length + (lang === 'zh' ? ' 项' : ' params');
       const bSel = document.getElementById('acesBlockSelect');
       bSel.innerHTML = '<option value="">' + (lang === 'zh' ? '全部数据块' : 'All Blocks') + ' (' + res.blockPaths.length + ')</option>'
         + res.blockPaths.map((bp) => '<option value="' + esc(bp) + '">' + esc(bp || (lang === 'zh' ? '(root 根级)' : '(root)')) + '</option>').join('');
@@ -4297,7 +4345,7 @@ async function loadWpcostRawBlk() {
     wpInspected = res;
     wpPage = 0;
     if (res.ok) {
-      document.getElementById('wpSourceBadge').textContent = (res.source === 'stock' ? (lang === 'zh' ? '原版备份 stock' : 'Stock') : (lang === 'zh' ? '当前包' : 'Active')) + ' · ' + res.params.length + (lang === 'zh' ? ' 项' : ' params');
+      document.getElementById('wpSourceBadge').textContent = blkBaselineSourceLabel(res.source) + ' · ' + res.params.length + (lang === 'zh' ? ' 项' : ' params');
       const bSel = document.getElementById('wpBlockSelect');
       bSel.innerHTML = '<option value="">' + (lang === 'zh' ? '全部数据块' : 'All Blocks') + ' (' + res.blockPaths.length + ')</option>'
         + res.blockPaths.map((bp) => '<option value="' + esc(bp) + '">' + esc(bp || (lang === 'zh' ? '(root 根级)' : '(root)')) + '</option>').join('');
@@ -5257,7 +5305,7 @@ document.getElementById('qInput').addEventListener('input', () => {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => loadList(true), 180);
 });
-for (const id of ['countrySelect', 'classSelect', 'rankSelect', 'sortSelect', 'onlyModCheck']) {
+for (const id of ['countrySelect', 'classSelect', 'rankSelect', 'sortSelect', 'onlyModCheck', 'onlyModVehicleCheck', 'versionSelect']) {
   document.getElementById(id).addEventListener('change', () => loadList(true));
 }
 for (const id of ['minBrInput', 'maxBrInput']) {
@@ -5279,7 +5327,9 @@ document.getElementById('btnClearFilter').addEventListener('click', () => {
   document.getElementById('minBrInput').value = '';
   document.getElementById('maxBrInput').value = '';
   document.getElementById('sortSelect').value = 'default';
+  document.getElementById('versionSelect').value = 'all';
   document.getElementById('onlyModCheck').checked = false;
+  document.getElementById('onlyModVehicleCheck').checked = false;
   loadList(true);
 });
 document.getElementById('btnPrev').addEventListener('click', () => { if (page > 0) { page--; loadList(false); } });
@@ -6487,8 +6537,329 @@ function getCurrentFilterPayload() {
     minBr: document.getElementById('minBrInput').value.trim(),
     maxBr: document.getElementById('maxBrInput').value.trim(),
     onlyModified: document.getElementById('onlyModCheck').checked,
+    edition: document.getElementById('versionSelect').value,
   };
 }
+
+// ---------------------------------------------------------------------------
+// AI bot pool customization: category switches, per-vehicle rules and weights.
+// The server rewrites BattleMatchmaker's customBots pool on every enqueue; saving here only
+// changes bot selection and never writes a client pack.
+// ---------------------------------------------------------------------------
+const aiPoolModal = document.getElementById('aiPoolModal');
+const AI_POOL_CATEGORY_ORDER = ['research', 'premium', 'squadron', 'pack', 'gift', 'event', 'special'];
+const AI_POOL_TEXT = {
+  zh: {
+    title: '🤖 AI 选车与概率',
+    desc: '控制 Bot 可以使用哪些载具，以及各类载具/单车的相对权重。权重是相对值，游戏按权重随机抽取；保存后下一场战斗生效，不需要重启游戏（本模组服务重启后仍保留）。',
+    categoriesTitle: '载具类型开关与权重倍率',
+    newWeight: '新增载具基础权重',
+    newWeightHint: '仅用于原本不在 Bot 池中的联队、礼包、活动等载具；1 = 普通坦克/飞机基准',
+    search: '搜索载具名称或 ID...',
+    allCategories: '全部类型',
+    stats: '显示 {from}-{to} / {total} 辆（仅基础载具，AI 版按基础载具规则）',
+    pageInfo: '第 {page} / {pages} 页',
+    prev: '上一页', next: '下一页',
+    follow: '跟随类别', forceUse: '强制使用', forceDeny: '强制不用',
+    weight: '权重倍率',
+    allowed: 'Bot 使用', denied: 'Bot 不使用',
+    save: '保存 AI 选车', close: '关闭', reset: '恢复默认',
+    saved: '已保存 AI 选车设置，下一场战斗生效。',
+    failed: '保存失败：',
+    noVehicles: '没有匹配的载具',
+    loadFailed: '加载失败：',
+    cat: {
+      research: ['研发/银狮科技树', '常规科技树载具'],
+      premium: ['金币/高级载具', '科技树中的金币载具'],
+      squadron: ['联队载具', 'researchType = clanVehicle'],
+      pack: ['礼包载具', 'premiumPack 标记'],
+      gift: ['赠品载具', 'gift 标记'],
+      event: ['活动载具', 'event 标记'],
+      special: ['其他/隐藏载具', '未在科技树、仅拥有后显示或带特殊部件；可能含测试载具'],
+    },
+  },
+  en: {
+    title: '🤖 AI Vehicle Selection & Weights',
+    desc: 'Choose which vehicles bots may use and set relative weights per category or vehicle. Weights are relative; the game samples by weight. Changes apply to the next battle and need no game restart (the mod server keeps them across restarts).',
+    categoriesTitle: 'Category switches & weight multipliers',
+    newWeight: 'Newly added vehicle base weight',
+    newWeightHint: 'Only for squadron, pack and event vehicles the stock bot pool does not include; 1 = normal tank/aircraft baseline',
+    search: 'Search vehicle name or ID...',
+    allCategories: 'All categories',
+    stats: 'Showing {from}-{to} / {total} base vehicles (AI versions follow their base vehicle rules)',
+    pageInfo: 'Page {page} / {pages}',
+    prev: 'Prev', next: 'Next',
+    follow: 'Follow category', forceUse: 'Force use', forceDeny: 'Force deny',
+    weight: 'Weight multiplier',
+    allowed: 'Bots use', denied: 'Bots skip',
+    save: 'Save AI selection', close: 'Close', reset: 'Reset defaults',
+    saved: 'AI vehicle selection saved; it applies to the next battle.',
+    failed: 'Save failed: ',
+    noVehicles: 'No matching vehicles',
+    loadFailed: 'Load failed: ',
+    cat: {
+      research: ['Research / silver tree', 'Regular research-tree vehicles'],
+      premium: ['Golden / premium', 'Golden vehicles in the tech tree'],
+      squadron: ['Squadron', 'researchType = clanVehicle'],
+      pack: ['Pack', 'premiumPack flag'],
+      gift: ['Gift', 'gift flag'],
+      event: ['Event', 'event flag'],
+      special: ['Other / hidden', 'Not in the tree, owned-only or special-part vehicles; may contain test vehicles'],
+    },
+  },
+};
+let aiPoolDraft = null;
+let aiPoolCounts = {};
+let aiPoolCategories = AI_POOL_CATEGORY_ORDER.slice();
+let aiPoolItems = [];
+let aiPoolTotal = 0;
+let aiPoolPage = 0;
+let aiPoolSeq = 0;
+let aiPoolSearchTimer = null;
+const aiPoolPageSize = 60;
+
+function aiPoolT() {
+  return AI_POOL_TEXT[lang] || AI_POOL_TEXT.zh;
+}
+function aiPoolCategoryLabel(category) {
+  const entry = aiPoolT().cat[category];
+  return entry ? entry[0] : category;
+}
+function aiPoolEsc(value) {
+  return esc(String(value ?? ''));
+}
+function aiPoolRuleState(item) {
+  if (!aiPoolDraft) return { enabled: false, mult: 1, rule: {} };
+  const rule = aiPoolDraft.rules?.[item.id] || {};
+  const categories = Array.isArray(item.aiCategories) ? item.aiCategories : [];
+  const enabled = rule.enabled !== undefined
+    ? rule.enabled
+    : categories.some((category) => aiPoolDraft.categories?.[category]?.enabled === true);
+  const enabledCategories = categories.filter((entry) => aiPoolDraft.categories?.[entry]?.enabled === true);
+  const category = enabledCategories[0] || categories[0];
+  const catWeight = enabledCategories.length > 0
+    ? Math.max(...enabledCategories.map((entry) => Number(aiPoolDraft.categories?.[entry]?.weight ?? 1)))
+    : (category ? Number(aiPoolDraft.categories?.[category]?.weight ?? 1) : 1);
+  const mult = (Number.isFinite(catWeight) ? catWeight : 1) * Number(rule.weight ?? 1);
+  return { enabled: Boolean(enabled), mult: Number.isFinite(mult) ? mult : 1, rule };
+}
+function aiPoolSetRule(id, patch) {
+  if (!aiPoolDraft) return;
+  const next = { ...(aiPoolDraft.rules?.[id] || {}) };
+  if (Object.prototype.hasOwnProperty.call(patch, 'enabled')) {
+    if (patch.enabled === undefined) delete next.enabled;
+    else next.enabled = patch.enabled;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'weight')) {
+    const n = Number(patch.weight);
+    if (Number.isFinite(n) && n > 0 && Math.abs(n - 1) > 1e-9) next.weight = Math.min(100, Math.max(0.01, n));
+    else delete next.weight;
+  }
+  if (next.enabled === undefined && next.weight === undefined) delete aiPoolDraft.rules[id];
+  else aiPoolDraft.rules[id] = next;
+}
+function aiPoolRenderCategories() {
+  const box = document.getElementById('aiPoolCategories');
+  if (!box || !aiPoolDraft) return;
+  const t = aiPoolT();
+  box.innerHTML = aiPoolCategories.map((category) => {
+    const entry = t.cat[category] || [category, ''];
+    const state = aiPoolDraft.categories?.[category] || { enabled: false, weight: 1 };
+    return '<div style="display:flex;align-items:center;gap:8px;padding:5px 0;border-bottom:1px solid var(--border)">'
+      + '<input type="checkbox" data-ai-cat-enabled="' + aiPoolEsc(category) + '"' + (state.enabled ? ' checked' : '') + '>'
+      + '<span style="min-width:150px">' + aiPoolEsc(entry[0]) + ' <span style="color:var(--muted)">(' + aiPoolEsc(aiPoolCounts[category] ?? 0) + ')</span></span>'
+      + '<span style="flex:1;font-size:11px;color:var(--muted)">' + aiPoolEsc(entry[1]) + '</span>'
+      + '<span style="font-size:11px;color:var(--muted)">×</span>'
+      + '<input type="number" data-ai-cat-weight="' + aiPoolEsc(category) + '" min="0.01" max="100" step="0.1" value="' + aiPoolEsc(state.weight ?? 1) + '" style="width:76px" title="' + aiPoolEsc(t.weight) + '">'
+      + '</div>';
+  }).join('');
+}
+function aiPoolRenderList() {
+  const box = document.getElementById('aiPoolList');
+  if (!box) return;
+  const t = aiPoolT();
+  const keepScroll = box.scrollTop;
+  if (!aiPoolItems.length) {
+    box.innerHTML = '<div style="padding:16px;text-align:center;color:var(--muted)">' + aiPoolEsc(t.noVehicles) + '</div>';
+    return;
+  }
+  box.innerHTML = aiPoolItems.map((item) => {
+    const state = aiPoolRuleState(item);
+    const cats = (item.aiCategories || []).map((category) => '<span class="badge">' + aiPoolEsc(aiPoolCategoryLabel(category)) + '</span>').join(' ');
+    const rule = state.rule;
+    const enabledValue = rule.enabled === true ? 'true' : rule.enabled === false ? 'false' : '';
+    const title = lang === 'zh' ? (item.nameZh || item.nameEn) : (item.nameEn || item.nameZh);
+    const weight = rule.weight ?? 1;
+    return '<div class="ai-pool-row" data-ai-pool-row="' + aiPoolEsc(item.id) + '" style="display:flex;gap:8px;align-items:center;padding:5px 4px;border-bottom:1px solid var(--border)">'
+      + '<div style="flex:1;min-width:0">'
+      + '<div><strong>' + aiPoolEsc(title) + '</strong> ' + cats + '</div>'
+      + '<div class="mono" style="font-size:11px;color:var(--muted)">' + aiPoolEsc(item.id) + ' · ' + aiPoolEsc(countryLabel(item.country)) + ' · ' + aiPoolEsc(String(item.unitClass || '').replace(/^exp_/, '')) + ' · BR ' + aiPoolEsc(mrankToBr(item.economicRankHistorical)) + '</div>'
+      + '</div>'
+      + '<select data-ai-rule-enabled="' + aiPoolEsc(item.id) + '" style="width:112px">'
+      + '<option value=""' + (enabledValue === '' ? ' selected' : '') + '>' + aiPoolEsc(t.follow) + '</option>'
+      + '<option value="true"' + (enabledValue === 'true' ? ' selected' : '') + '>' + aiPoolEsc(t.forceUse) + '</option>'
+      + '<option value="false"' + (enabledValue === 'false' ? ' selected' : '') + '>' + aiPoolEsc(t.forceDeny) + '</option>'
+      + '</select>'
+      + '<input type="number" data-ai-rule-weight="' + aiPoolEsc(item.id) + '" min="0.01" max="100" step="0.1" value="' + aiPoolEsc(weight) + '" style="width:76px" title="' + aiPoolEsc(t.weight) + '">'
+      + '<span class="badge ' + (state.enabled ? 'ok' : 'info') + '" style="min-width:70px;text-align:center">' + aiPoolEsc(state.enabled ? t.allowed : t.denied) + ' ×' + aiPoolEsc(state.mult.toFixed(2)) + '</span>'
+      + '</div>';
+  }).join('');
+  box.scrollTop = keepScroll;
+}
+function aiPoolRenderPager() {
+  const totalPages = Math.max(1, Math.ceil(aiPoolTotal / aiPoolPageSize));
+  const t = aiPoolT();
+  const stats = document.getElementById('aiPoolStats');
+  const from = aiPoolTotal === 0 ? 0 : aiPoolPage * aiPoolPageSize + 1;
+  const to = Math.min(aiPoolTotal, (aiPoolPage + 1) * aiPoolPageSize);
+  if (stats) stats.textContent = t.stats.replace('{from}', String(from)).replace('{to}', String(to)).replace('{total}', String(aiPoolTotal));
+  const info = document.getElementById('aiPoolPageInfo');
+  if (info) info.textContent = t.pageInfo.replace('{page}', String(aiPoolPage + 1)).replace('{pages}', String(totalPages));
+  const prev = document.getElementById('btnAiPoolPrev');
+  const next = document.getElementById('btnAiPoolNext');
+  if (prev) prev.disabled = aiPoolPage <= 0;
+  if (next) next.disabled = aiPoolPage + 1 >= totalPages;
+}
+function aiPoolRenderAll() {
+  aiPoolRenderCategories();
+  aiPoolRenderList();
+  aiPoolRenderPager();
+}
+function aiPoolFilterOptions() {
+  const select = document.getElementById('aiPoolCategoryFilter');
+  if (!select) return;
+  const current = select.value;
+  const t = aiPoolT();
+  select.innerHTML = '<option value="">' + aiPoolEsc(t.allCategories) + '</option>'
+    + aiPoolCategories.map((category) => '<option value="' + aiPoolEsc(category) + '">' + aiPoolEsc(aiPoolCategoryLabel(category)) + '</option>').join('');
+  select.value = aiPoolCategories.includes(current) ? current : '';
+}
+async function aiPoolLoadVehicles(resetPage) {
+  if (resetPage) aiPoolPage = 0;
+  const seq = ++aiPoolSeq;
+  const params = new URLSearchParams();
+  params.set('edition', 'player');
+  params.set('aiPoolOnly', '1');
+  params.set('limit', String(aiPoolPageSize));
+  params.set('offset', String(aiPoolPage * aiPoolPageSize));
+  const q = document.getElementById('aiPoolSearch')?.value.trim();
+  const category = document.getElementById('aiPoolCategoryFilter')?.value || '';
+  if (q) params.set('q', q);
+  if (category) params.set('aiCategory', category);
+  const res = await apiGet('/vehicles?' + params.toString());
+  if (seq !== aiPoolSeq) return;
+  if (!res.ok) {
+    showToast(aiPoolT().loadFailed + (res.error || 'error'), 'err');
+    return;
+  }
+  aiPoolItems = res.items || [];
+  aiPoolTotal = Number(res.total) || 0;
+  aiPoolRenderAll();
+}
+function applyAiPoolLanguage() {
+  const btn = document.getElementById('btnAiPool');
+  if (btn) btn.textContent = lang === 'zh' ? '🤖 AI 选车' : '🤖 AI Vehicles';
+  if (!aiPoolModal || !aiPoolModal.classList.contains('open')) return;
+  const t = aiPoolT();
+  document.getElementById('aiPoolTitle').textContent = t.title;
+  document.getElementById('aiPoolDesc').textContent = t.desc;
+  document.getElementById('aiPoolCategoriesTitle').textContent = t.categoriesTitle;
+  document.getElementById('aiPoolNewWeightLabel').textContent = t.newWeight;
+  document.getElementById('aiPoolNewWeightHint').textContent = t.newWeightHint;
+  document.getElementById('aiPoolSearch').placeholder = t.search;
+  document.getElementById('btnAiPoolPrev').textContent = t.prev;
+  document.getElementById('btnAiPoolNext').textContent = t.next;
+  document.getElementById('btnAiPoolResetDefaults').textContent = t.reset;
+  document.getElementById('btnAiPoolSave').textContent = t.save;
+  document.getElementById('btnAiPoolClose').textContent = t.close;
+  aiPoolFilterOptions();
+  if (aiPoolDraft) aiPoolRenderAll();
+}
+async function openAiPoolModal() {
+  const res = await apiGet('/ai-pool');
+  if (!res.ok) {
+    showToast(aiPoolT().loadFailed + (res.error || 'error'), 'err');
+    return;
+  }
+  aiPoolDraft = JSON.parse(JSON.stringify(res.settings));
+  aiPoolCounts = res.counts || {};
+  aiPoolCategories = Array.isArray(res.categories) && res.categories.length ? res.categories : AI_POOL_CATEGORY_ORDER.slice();
+  aiPoolPage = 0;
+  document.getElementById('aiPoolNewWeight').value = String(aiPoolDraft.newVehicleWeight ?? 1);
+  document.getElementById('aiPoolSearch').value = '';
+  document.getElementById('aiPoolCategoryFilter').value = '';
+  aiPoolFilterOptions();
+  aiPoolModal.classList.add('open');
+  applyAiPoolLanguage();
+  await aiPoolLoadVehicles(true);
+}
+async function saveAiPoolSettings() {
+  if (!aiPoolDraft) return;
+  const res = await apiPost('/ai-pool', { settings: aiPoolDraft });
+  if (!res.ok) {
+    showToast(aiPoolT().failed + (res.error || 'error'), 'err');
+    return;
+  }
+  aiPoolDraft = JSON.parse(JSON.stringify(res.settings));
+  aiPoolRenderAll();
+  showToast(aiPoolT().saved, 'ok');
+}
+document.getElementById('btnAiPool').addEventListener('click', openAiPoolModal);
+document.getElementById('btnAiPoolClose').addEventListener('click', () => aiPoolModal.classList.remove('open'));
+document.getElementById('btnAiPoolSave').addEventListener('click', saveAiPoolSettings);
+document.getElementById('btnAiPoolResetDefaults').addEventListener('click', async () => {
+  const ok = await openConfirmModal(aiPoolT().reset, aiPoolT().reset + '?');
+  if (!ok) return;
+  const res = await apiPost('/ai-pool', { settings: {} });
+  if (!res.ok) { showToast(aiPoolT().failed + (res.error || 'error'), 'err'); return; }
+  aiPoolDraft = JSON.parse(JSON.stringify(res.settings));
+  aiPoolCounts = res.counts || aiPoolCounts;
+  document.getElementById('aiPoolNewWeight').value = String(aiPoolDraft.newVehicleWeight ?? 1);
+  aiPoolRenderAll();
+  showToast(aiPoolT().saved, 'ok');
+});
+document.getElementById('btnAiPoolPrev').addEventListener('click', () => { if (aiPoolPage > 0) { aiPoolPage--; aiPoolLoadVehicles(false); } });
+document.getElementById('btnAiPoolNext').addEventListener('click', () => {
+  if ((aiPoolPage + 1) * aiPoolPageSize < aiPoolTotal) { aiPoolPage++; aiPoolLoadVehicles(false); }
+});
+document.getElementById('aiPoolSearch').addEventListener('input', () => {
+  clearTimeout(aiPoolSearchTimer);
+  aiPoolSearchTimer = setTimeout(() => aiPoolLoadVehicles(true), 180);
+});
+document.getElementById('aiPoolCategoryFilter').addEventListener('change', () => aiPoolLoadVehicles(true));
+document.getElementById('aiPoolNewWeight').addEventListener('change', (event) => {
+  if (!aiPoolDraft) return;
+  const n = Number(event.target.value);
+  aiPoolDraft.newVehicleWeight = Number.isFinite(n) ? Math.min(100, Math.max(0.01, n)) : 1;
+});
+document.getElementById('aiPoolCategories').addEventListener('change', (event) => {
+  if (!aiPoolDraft) return;
+  const target = event.target;
+  if (!(target instanceof HTMLElement)) return;
+  const category = target.getAttribute('data-ai-cat-enabled');
+  const weightCategory = target.getAttribute('data-ai-cat-weight');
+  if (category) {
+    if (target instanceof HTMLInputElement) aiPoolDraft.categories[category].enabled = target.checked;
+  } else if (weightCategory) {
+    const n = Number(target.value);
+    aiPoolDraft.categories[weightCategory].weight = Number.isFinite(n) ? Math.min(100, Math.max(0.01, n)) : 1;
+  }
+  aiPoolRenderAll();
+});
+document.getElementById('aiPoolList').addEventListener('change', (event) => {
+  if (!aiPoolDraft) return;
+  const target = event.target;
+  if (!(target instanceof HTMLElement)) return;
+  const enabledId = target.getAttribute('data-ai-rule-enabled');
+  const weightId = target.getAttribute('data-ai-rule-weight');
+  if (enabledId) {
+    const value = target.value;
+    aiPoolSetRule(enabledId, { enabled: value === '' ? undefined : value === 'true' });
+  } else if (weightId) {
+    aiPoolSetRule(weightId, { weight: target.value });
+  }
+  aiPoolRenderList();
+});
 
 // Multi-Profile Presets Modal wiring
 const profilesModal = document.getElementById('profilesModal');
@@ -7682,7 +8053,7 @@ document.getElementById('btnResetGlobalFile').addEventListener('click', async ()
 });
 
 // Close non-blocking modals on backdrop click and Escape key
-for (const m of [weaponPickerModal, sensorPickerModal, diffModal, profilesModal, copyVehModal, batchModal, exportModal, importModal]) {
+for (const m of [weaponPickerModal, sensorPickerModal, diffModal, profilesModal, copyVehModal, batchModal, exportModal, importModal, aiPoolModal]) {
   if (!m) continue;
   m.addEventListener('click', (ev) => {
     if (ev.target === m) m.classList.remove('open');
@@ -7702,7 +8073,7 @@ window.addEventListener('keydown', (ev) => {
       document.getElementById('btnUnsavedCancel')?.click();
       return;
     }
-    for (const m of [weaponPickerModal, sensorPickerModal, diffModal, profilesModal, copyVehModal, batchModal, exportModal, importModal]) {
+    for (const m of [weaponPickerModal, sensorPickerModal, diffModal, profilesModal, copyVehModal, batchModal, exportModal, importModal, aiPoolModal]) {
       if (m && m.classList.contains('open')) {
         m.classList.remove('open');
         return;

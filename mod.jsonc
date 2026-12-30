@@ -9,11 +9,11 @@
     "zh-CN": "游戏内载具参数修改器",
     "en": "In-Game Vehicle Parameter Editor"
   },
-  "version": "1.7.2",
+  "version": "1.9.2",
   "author": "Jiabailisan",
   "description": {
-    "zh-CN": "游戏内可视化参数编辑器，支持陆军、固定翼、直升机、海军与步兵的常用参数、经济与分房权重，以及 aces.vromfs.bin 和 wpcost.blk 原始参数浏览、编辑与增量补丁生成。",
-    "en": "In-game visual parameter editor for ground vehicles, fixed-wing aircraft, helicopters, naval units and infantry: curated parameters, economy/BR, raw aces.vromfs.bin and wpcost.blk inspection, editing and incremental patch generation."
+    "zh-CN": "游戏内可视化参数编辑器，支持陆军、固定翼、直升机、海军与步兵的常用参数、经济与分房权重，以及 aces.vromfs.bin 和 wpcost.blk 原始参数浏览、编辑与增量补丁生成；支持编辑其他已启用模组加入的模组载具与 3D 模型，为每辆载具提供与玩家版互不影响的独立 AI（Bot）版本，并可自定义 Bot 选车载具类型、单车启用/禁用与相对概率权重。",
+    "en": "In-game visual parameter editor for ground vehicles, fixed-wing aircraft, helicopters, naval units and infantry: curated parameters, economy/BR, raw aces.vromfs.bin and wpcost.blk inspection, editing and incremental patch generation; supports vehicles added by enabled mods and their 3D models, gives every vehicle an independent editable AI (bot) version, and lets you customize which vehicle types and individual vehicles bots may use and their relative probability weights."
   },
   "api_version": "0.1-experimental",
   "game_versions": ["2.61.*", "2.63.*"],
