@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
@@ -41,14 +41,14 @@ async function checkAsync(name, fn) {
 console.log('=== wto-vehicle-editor self-check ===');
 
 // 1. Module imports (Node 24 erasableSyntaxOnly compatibility)
-const i18nMod = await import(path.join(rootDir, 'server/param-i18n.ts'));
-const blkLibMod = await import(path.join(rootDir, 'server/lib/blk/index.ts'));
-const vromfsMod = await import(path.join(rootDir, 'server/lib/vromfs/index.ts'));
-const tuningMod = await import(path.join(rootDir, 'server/panel-tuning.ts'));
-const htmlMod = await import(path.join(rootDir, 'server/panel-html.ts'));
-const inspMod = await import(path.join(rootDir, 'server/blk-inspector.ts'));
-const indexMod = await import(path.join(rootDir, 'server/index.ts'));
-const covMod = await import(path.join(rootDir, 'scripts/i18n-coverage.mjs'));
+const i18nMod = await import(pathToFileURL(path.join(rootDir, 'server/param-i18n.ts')).href);
+const blkLibMod = await import(pathToFileURL(path.join(rootDir, 'server/lib/blk/index.ts')).href);
+const vromfsMod = await import(pathToFileURL(path.join(rootDir, 'server/lib/vromfs/index.ts')).href);
+const tuningMod = await import(pathToFileURL(path.join(rootDir, 'server/panel-tuning.ts')).href);
+const htmlMod = await import(pathToFileURL(path.join(rootDir, 'server/panel-html.ts')).href);
+const inspMod = await import(pathToFileURL(path.join(rootDir, 'server/blk-inspector.ts')).href);
+const indexMod = await import(pathToFileURL(path.join(rootDir, 'server/index.ts')).href);
+const covMod = await import(pathToFileURL(path.join(rootDir, 'scripts/i18n-coverage.mjs')).href);
 
 check('All server TypeScript modules import cleanly', () => {
   assert.equal(typeof indexMod.default, 'object');
@@ -277,6 +277,82 @@ check('Server helpers: createBlocks, int64 bounds, color uint32 packing, and CSR
   );
   assert.deepEqual(humanFilterTwo.pool.humans.map((h) => h.name), ['us_m4']);
   assert.deepEqual(humanFilterTwo.pool.someFutureField, ['kept']);
+
+  // AI bot-pool customization: default switches preserve the stock pool, category switches can
+  // enable excluded vehicle types, and per-vehicle rules override the category defaults.
+  {
+    const base = {
+      country: 'country_usa', rank: 5, requires: undefined, researchPoints: 0, silverLions: 0,
+      goldenEagles: 0, openCostGold: 0, premiumPack: false, gift: false, event: false,
+      inTechTree: true, treeOrder: 0, onlyShownWhenOwned: false, parts: [],
+      economicRank: 10, economicRankArcade: 10, economicRankHistorical: 10, economicRankSimulation: 10,
+    };
+    const tank = (name, extra = {}) => indexMod.buildAiVehicleMeta({ ...base, name, unitClass: 'exp_tank', ...extra });
+    const plane = (name, extra = {}) => indexMod.buildAiVehicleMeta({ ...base, name, unitClass: 'exp_fighter', ...extra });
+    const metas = [
+      tank('tank_regular'),
+      tank('tank_gold', { goldenEagles: 1200 }),
+      tank('tank_squad', { researchType: 'clanVehicle' }),
+      tank('tank_gift', { gift: true }),
+      tank('tank_pack', { premiumPack: true }),
+      tank('tank_event', { event: true }),
+      tank('tank_special', { inTechTree: false }),
+      plane('plane_regular'),
+    ];
+    const metaById = new Map(metas.map((m) => [m.name, m]));
+    const launch = {
+      difficulty: 'realistic', minMrank: 0, maxMrank: 20, useTankBots: true,
+      isPve: false, countriesAllies: ['country_usa'], countriesAxis: ['country_ussr'],
+    };
+    const pool = {
+      tanks: [
+        { name: 'tank_regular', country: 'usa', weight: 1 },
+        { name: 'tank_gold', country: 'usa', weight: 0.85 },
+        { name: 'unknown_external', country: 'usa', weight: 1 },
+      ],
+      aircrafts: [{ name: 'plane_regular', country: 'usa', weight: 1 }],
+      ships: [],
+      humans: [{ name: 'us_m16', country: 'usa', weight: 1 }],
+      futureField: ['kept'],
+    };
+    const defaults = indexMod.createDefaultAiPoolSettings();
+    const unchanged = indexMod.customizeAiBotPool(pool, launch, metaById, defaults);
+    assert.equal(unchanged.added, 0);
+    assert.equal(unchanged.removed, 0);
+    assert.equal(unchanged.reweighted, 0);
+    assert.deepEqual(unchanged.pool.tanks.map((t) => t.name), ['tank_regular', 'tank_gold', 'unknown_external']);
+    assert.deepEqual(unchanged.pool.someFutureField ?? unchanged.pool.futureField, ['kept']);
+    assert.deepEqual(unchanged.pool.humans.map((h) => h.name), ['us_m16']);
+
+    const settings = indexMod.createDefaultAiPoolSettings();
+    settings.categories.squadron.enabled = true;
+    settings.categories.squadron.weight = 2;
+    settings.categories.gift.enabled = true;
+    settings.categories.gift.weight = 1.5;
+    const enabled = indexMod.customizeAiBotPool(pool, launch, metaById, settings);
+    const aiNames = enabled.pool.tanks.map((t) => t.name);
+    assert.ok(aiNames.includes('tank_squad'), 'enabled squadron category must add missing squadron vehicles');
+    assert.ok(aiNames.includes('tank_gift'), 'enabled gift category must add missing gift vehicles');
+    assert.ok(!aiNames.includes('tank_pack'), 'premiumPack vehicles stay out until the pack switch is on');
+    assert.ok(!aiNames.includes('tank_event'), 'event vehicles stay out until the event switch is on');
+    assert.ok(!aiNames.includes('tank_special'), 'hidden vehicles stay out until the special switch is on');
+    const squadEntry = enabled.pool.tanks.find((t) => t.name === 'tank_squad');
+    const giftEntry = enabled.pool.tanks.find((t) => t.name === 'tank_gift');
+    assert.equal(squadEntry.weight, 2, 'added vehicle uses base weight × category weight');
+    assert.equal(giftEntry.weight, 1.5);
+    // Standard research vehicles are already considered by the server; defaults must not append
+    // every missing one when its category happens to be enabled.
+    assert.equal(enabled.pool.tanks.filter((t) => t.name === 'tank_regular').length, 1);
+
+    const overridden = indexMod.createDefaultAiPoolSettings();
+    overridden.rules.tank_regular = { enabled: false };
+    overridden.rules.tank_gold = { weight: 3 };
+    overridden.rules.tank_special = { enabled: true };
+    const custom = indexMod.customizeAiBotPool(pool, launch, metaById, overridden);
+    assert.ok(!custom.pool.tanks.some((t) => t.name === 'tank_regular'), 'per-vehicle deny removes a stock entry');
+    assert.ok(custom.pool.tanks.some((t) => t.name === 'tank_gold' && t.weight === 2.55), 'per-vehicle weight multiplies the stock weight');
+    assert.ok(custom.pool.tanks.some((t) => t.name === 'tank_special'), 'per-vehicle allow can enable an otherwise disabled category');
+  }
 
   // Auto-emit addBlock for new indexed custom blocks (e.g. adding MLWS sensors/sensor[2]) & skip invalid non-createBlocks ops
   const mockTree = {
@@ -1333,6 +1409,32 @@ check('AI clone names come from the stock table that holds them (units.csv or in
   assert.equal(indexMod.buildAiCloneLangCsv([], names), undefined);
 });
 
+check('AI clone scanner finds mod-vehicle unit clones in any unit folder and ignores FM clones', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wto-ve-aiscan-'));
+  try {
+    const root = path.join(tmpRoot, 'client/packs/aces.vromfs.bin');
+    const files = [
+      'gamedata/units/tankmodels/mod_tank__wto_ai.blk',
+      'gamedata/units/wheeled_vehicles/mod_wheeled__wto_ai.blk',
+      'gamedata/units/humans/mod_soldier__wto_ai.blk',
+      'gamedata/flightmodels/mod_plane__wto_ai.blk',
+      'gamedata/flightmodels/fm/mod_plane__wto_ai.blk',
+    ];
+    for (const file of files) {
+      const full = path.join(root, ...file.split('/'));
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, '');
+    }
+    assert.deepEqual(
+      [...indexMod.scanBootReadyAiClones(tmpRoot)].sort(),
+      ['mod_plane', 'mod_soldier', 'mod_tank', 'mod_wheeled'],
+      'unit clones anywhere in the editor pack count as ready; an aircraft FM clone does not',
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
 // 2f. Behaviour parity: an infantry clone is built by the same steps as a tank clone
 check('Infantry and vehicle AI clones produce the same artifact set (only the ECS unit template differs)', () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wto-ve-cloneparity-'));
@@ -1871,7 +1973,7 @@ if (rgIdx >= 0 && process.argv[rgIdx + 1]) {
   // char.vromfs.bin holds seven of them), plus 20 units for infantry and 20 vehicles for wpcost.
   // Rows count every occurrence; contexts count unique pathStr+name. The sample list is frozen in
   // scripts/i18n-coverage.mjs, so a number can never be improved by swapping in easier files.
-  const covMod = await import(path.join(rootDir, 'scripts/i18n-coverage.mjs'));
+  const covMod = await import(pathToFileURL(path.join(rootDir, 'scripts/i18n-coverage.mjs')).href);
   const buildCovEnv = (lg) => {
     const fn = new Function(i18nJs + '\nlet lang = ' + JSON.stringify(lg) + ';\n' + appJs.slice(0, appJs.indexOf('function detectVehicleDomain')) + '\nreturn { describeParam };')();
     fn.describeParam.lang = lg;
@@ -2134,6 +2236,56 @@ if (rgIdx >= 0 && process.argv[rgIdx + 1]) {
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  check('Real-game editable AI baseline owns unit, FM, preset and sensor copies and follows AI-side slot swaps', () => {
+    const tankPlan = indexMod.buildAiClonePlan(
+      'jp_type_10',
+      'gamedata/units/tankmodels/jp_type_10.blk',
+      'jp_type_10__wto_ai',
+      false,
+      (blkPath) => insp.readStockAcesBlkTree(blkPath),
+      { full: true },
+    );
+    assert.equal(tankPlan.failed, false, 'a stock tank must build a full AI baseline');
+    assert.ok(tankPlan.files.has(tankPlan.unitPath), 'unit copy exists');
+    const unitTree = tankPlan.files.get(tankPlan.unitPath)?.tree;
+    assert.ok(unitTree, 'unit tree is readable');
+    // Every preset/sensor reference in the AI unit tree must point at an AI-owned copy.
+    const leakedRefs = [];
+    indexMod.visitBlkParams(unitTree, (param) => {
+      if (param.name.toLowerCase() !== 'blk' || param.value.type !== 'string') return;
+      const ref = String(param.value.value).toLowerCase();
+      if ((ref.startsWith('gamedata/sensors/') || ref.startsWith('gamedata/flightmodels/weaponpresets/'))
+        && !ref.includes('/wto_ai/')) leakedRefs.push(ref);
+    });
+    assert.deepEqual(leakedRefs, [], 'AI unit still references player-editable shared presets/sensors');
+    // Infantry plan gets its own unit template.
+    const infPlan = indexMod.buildAiClonePlan(
+      'us_m16a4_standard',
+      'gamedata/units/humans/us_m16a4_standard.blk',
+      'us_m16a4_standard__wto_ai',
+      false,
+      (blkPath) => insp.readStockAcesBlkTree(blkPath),
+      { full: true, hasTemplate: (name) => insp.findTemplateFile(name) !== undefined },
+    );
+    assert.equal(infPlan.failed, false);
+    assert.equal(infPlan.infantryAiUnitTemplate, 'us_m16a4_standard__wto_ai_unit');
+    // A shared sensor chosen by the AI side is copied into the AI namespace and mapped.
+    const sensor = insp.listAllSensorBlks().map((s) => s.path).find((p) => !infPlan.sensorMap.has(p.toLowerCase()));
+    assert.ok(sensor, 'need at least one sensor not already referenced by the AI unit');
+    indexMod.extendAiPlanWithRefs(tankPlan, {
+      wpcost: {},
+      wpcostRaw: [],
+      aces: [{
+        targetBlk: tankPlan.unitPath,
+        ops: [{ path: ['sensors', 'sensor'], name: 'blk', type: 'string', value: sensor }],
+      }],
+    }, (blkPath) => insp.readStockAcesBlkTree(blkPath));
+    const mapped = tankPlan.sensorMap.get(sensor.toLowerCase());
+    assert.ok(mapped && mapped.includes('/sensors/wto_ai/'), 'AI-side sensor swap must get an AI-owned copy');
+    assert.ok(tankPlan.files.has(mapped), 'the AI sensor copy must be part of the baseline');
+    console.log('         AI baseline files: ' + tankPlan.files.size + ' (after sensor swap)');
   });
 }
 

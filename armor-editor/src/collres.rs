@@ -36,6 +36,12 @@ impl CollisionModel {
             return Err(format!("Bad CollisionResource magic: 0x{label:08x}"));
         }
         let version = label & 0xffff;
+        // GRP3 collision resources written by the asset pipeline still use the legacy
+        // 0xACE50000 stream (magic without an embedded version word, followed by a version u32).
+        // It carries the same per-node geometry but uses flat nodes instead of the V3 BVH stream.
+        if version == 0 {
+            return Self::parse_legacy(&mut r);
+        }
         if version != 3 {
             return Err(format!("Unsupported CollisionResource version: {version}"));
         }
@@ -249,4 +255,91 @@ impl CollisionModel {
 
         Ok(Self { bbox, nodes })
     }
+
+    fn parse_legacy(r: &mut Reader<'_>) -> Result<Self, String> {
+        const VERSION_PHYS_NAMES: u32 = 538_247_445;
+        const VERSION_FLAGS: u32 = 538_445_072;
+        let version = r.u32()?;
+        if !matches!(version, 537_397_541 | 538_247_445 | 538_312_992 | 538_445_072 | 538_968_832) {
+            return Err(format!("Unsupported legacy CollisionResource version: {version}"));
+        }
+        let _bounding_sphere_size = r.u32()?;
+        r.skip(20)?; // bounding sphere: center(3 f32) + radius(2 f32)
+        let block_size = r.u32()? as usize;
+        let block_bytes = r.read_bytes(block_size)?;
+        let mut br = Reader::new(block_bytes);
+        let collision_flags = if version >= VERSION_FLAGS { br.u32()? } else { 0 };
+        let node_count = br.u32()? as usize;
+
+        let mut nodes = Vec::with_capacity(node_count.min(65536));
+        let mut model_min = [f32::INFINITY; 3];
+        let mut model_max = [f32::NEG_INFINITY; 3];
+
+        for _ in 0..node_count {
+            let name = read_padded_string(&mut br)?;
+            if version >= VERSION_PHYS_NAMES {
+                let _phys_mat = read_padded_string(&mut br)?;
+            }
+            let collision_type = br.u32()?;
+            if (collision_flags & 2) != 0 {
+                br.skip(1)?; // behaviorFlags
+            }
+            let mut tm = [0f32; 12];
+            for value in &mut tm {
+                *value = br.f32()?;
+            }
+            let matrix = tmatrix_to_mat4(&tm);
+            if (collision_flags & 4) != 0 {
+                br.skip(48)?;
+            }
+            br.skip(20)?; // node bounding sphere
+            let bbox = [br.f32()?, br.f32()?, br.f32()?, br.f32()?, br.f32()?, br.f32()?];
+            let vertex_count = br.u32()? as usize;
+            let mut positions = Vec::with_capacity(vertex_count.saturating_mul(3));
+            for _ in 0..vertex_count.saturating_mul(3) {
+                positions.push(br.f32()?);
+            }
+            let index_count = br.u32()? as usize;
+            let mut indices = Vec::with_capacity((index_count / 3).saturating_mul(3));
+            for _ in 0..(index_count / 3) {
+                indices.push(br.u32()?);
+                indices.push(br.u32()?);
+                indices.push(br.u32()?);
+            }
+            if indices.is_empty() || name.is_empty() {
+                continue;
+            }
+            for axis in 0..3 {
+                if bbox[axis].is_finite() && bbox[axis + 3].is_finite() {
+                    model_min[axis] = model_min[axis].min(bbox[axis]);
+                    model_max[axis] = model_max[axis].max(bbox[axis + 3]);
+                }
+            }
+            nodes.push(CollisionMeshNode {
+                name,
+                node_type: collision_type.min(u8::MAX as u32) as u8,
+                bbox,
+                matrix,
+                positions,
+                indices,
+            });
+        }
+
+        let bbox = if model_min.iter().all(|v| v.is_finite()) && model_max.iter().all(|v| v.is_finite()) {
+            [model_min[0], model_min[1], model_min[2], model_max[0], model_max[1], model_max[2]]
+        } else {
+            [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0]
+        };
+        Ok(Self { bbox, nodes })
+    }
+}
+
+fn read_padded_string(r: &mut Reader<'_>) -> Result<String, String> {
+    let len = r.u32()? as usize;
+    let bytes = r.read_bytes(len)?;
+    let padding = (4 - (len & 3)) & 3;
+    if padding != 0 {
+        r.skip(padding)?;
+    }
+    Ok(String::from_utf8_lossy(bytes).into_owned())
 }

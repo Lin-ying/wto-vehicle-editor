@@ -279,7 +279,7 @@ export async function measureCoverage(insp, describe, samples = COVERAGE_SAMPLES
     if (!res.ok) throw new Error('coverage sample missing: ' + f);
     addParams(iw, res.params, 'infantry_weapon', describe);
   }
-  const indexMod = await import(path.join(rootDir, 'server/index.ts'));
+  const indexMod = await import(pathToFileURL(path.join(rootDir, 'server/index.ts')).href);
   for (const id of INFANTRY_WEAPON_SAMPLE.units) {
     const res = insp.resolveInfantryWeapon(id);
     if (!res.ok) continue;
@@ -352,8 +352,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     console.error('usage: node scripts/i18n-coverage.mjs <gameFolder> [--json out.json]');
     process.exit(2);
   }
-  const htmlMod = await import(path.join(rootDir, 'server/panel-html.ts'));
-  const inspMod = await import(path.join(rootDir, 'server/blk-inspector.ts'));
+  const htmlMod = await import(pathToFileURL(path.join(rootDir, 'server/panel-html.ts')).href);
+  const inspMod = await import(pathToFileURL(path.join(rootDir, 'server/blk-inspector.ts')).href);
   const i18nJs = htmlMod.renderPanelI18nJs();
   const appJs = htmlMod.renderPanelAppJs();
   const describeEnd = appJs.indexOf('function detectVehicleDomain');
